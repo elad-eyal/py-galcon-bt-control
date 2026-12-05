@@ -51,8 +51,10 @@ Get-FileHash .\GalconGL6100Control-<version>-x64.msi -Algorithm SHA256
 
 Requirements:
 
-- Windows with Bluetooth LE support
-- Python 3.10 or newer
+- Windows with Bluetooth LE support for the default local BLE backend
+- Python 3.10 or newer for the local/Windows backend
+- Python 3.11 or newer if you want the optional ESPHome Bluetooth Proxy backend
+  (`aioesphomeapi`)
 
 ```powershell
 python -m venv .venv
@@ -141,6 +143,55 @@ Configuration is stored in `%APPDATA%\Galcon GL6100 Control` for installed
 applications. Source runs also accept `galcon_mqtt.json` beside the scripts.
 Command-line options override file settings. Do not commit configuration files
 containing broker credentials.
+
+### Using an ESPHome Bluetooth Proxy
+
+The bridge can also run on Linux or in a container with no local Bluetooth
+adapter by using an ESPHome device as a remote BLE proxy. The local Windows
+`bleak` backend remains the default.
+
+Requirements:
+
+- ESPHome firmware with `bluetooth_proxy:` and the Native API enabled
+- Python 3.11+ for the bridge process (`aioesphomeapi` is in `requirements.txt`)
+- Network access from the bridge to the proxy's Native API port (default `6053`)
+
+Example `galcon_mqtt.json`:
+
+```json
+{
+  "ble_backend": "esphome",
+  "esphome_host": "10.55.0.81",
+  "esphome_port": 6053,
+  "esphome_noise_psk": "",
+  "esphome_password": "",
+  "mqtt_host": "mqtt",
+  "mqtt_port": 1883,
+  "prefix": "galcon_gl6100",
+  "mac": "",
+  "scan_time": 60,
+  "ble_connect_timeout": 60,
+  "poll_interval": 30,
+  "keep_connected": true
+}
+```
+
+Command-line example (dev container / Linux):
+
+```bash
+python galcon_mqtt.py --ble-backend esphome --esphome-host 10.55.0.81 \
+  --esphome-port 6053 --mqtt-host mqtt --mqtt-port 1883 --poll-interval 30 \
+  --keep-connected --http-port 8765
+```
+
+Notes:
+
+- Discovery matches the advertised `GL6100` name; `mac` is optional.
+- If you know the controller MAC but discovery reports a different address type,
+  set `ble_address_type` to `public` or `random`.
+- The dev container MQTT service is usually `mqtt:1883` (not `1833`).
+- API encryption is supported with `esphome_noise_psk`; leave it empty only when
+  the proxy API is intentionally unencrypted.
 
 ### Home Assistant Entities
 
