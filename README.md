@@ -171,8 +171,9 @@ Example `galcon_mqtt.json`:
   "mac": "",
   "scan_time": 60,
   "ble_connect_timeout": 60,
-  "poll_interval": 30,
-  "keep_connected": true
+  "poll_interval": 0,
+  "keep_connected": false,
+  "idle_grace": 120
 }
 ```
 
@@ -180,13 +181,15 @@ Command-line example (dev container / Linux):
 
 ```bash
 python galcon_mqtt.py --ble-backend esphome --esphome-host 10.55.0.81 \
-  --esphome-port 6053 --mqtt-host mqtt --mqtt-port 1883 --poll-interval 30 \
-  --keep-connected --http-port 8765
+  --esphome-port 6053 --mqtt-host mqtt --mqtt-port 1883 --http-port 8765
 ```
 
 Notes:
 
 - Discovery matches the advertised `GL6100` name; `mac` is optional.
+- By default the bridge disconnects after the normal idle grace (120 seconds)
+  to conserve controller battery. Avoid `--keep-connected` unless you
+  specifically need a persistent link, because it can increase battery drain.
 - If you know the controller MAC but discovery reports a different address type,
   set `ble_address_type` to `public` or `random`.
 - The dev container MQTT service is usually `mqtt:1883` (not `1833`).
@@ -286,12 +289,14 @@ from before editing, without connecting to the controller.
 By default, the bridge connects over BLE when a command or refresh is needed.
 After a successful setting change it keeps the connection open for 120 seconds
 to make follow-up commands faster, then disconnects to conserve controller
-battery. Relevant settings are:
+battery. This is the recommended mode for battery-powered controllers. Relevant
+settings are:
 
-- `idle_grace`: seconds to retain the connection after a command; use `0` to
-  disconnect immediately.
+- `idle_grace`: seconds to retain the connection after a command; default is
+  120. Use `0` to disconnect immediately.
 - `poll_interval`: background refresh interval in seconds; `0` disables it.
-- `keep_connected`: retain the BLE connection between operations.
+- `keep_connected`: retain the BLE connection between operations. Not
+  recommended for normal use because it can drain the controller battery faster.
 - `initial_refresh`: load status and programs when the bridge starts.
 - `ble_connect_timeout`: connection timeout for weak BLE signals.
 
