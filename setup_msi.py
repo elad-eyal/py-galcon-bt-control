@@ -24,7 +24,7 @@ from cx_Freeze import Executable, setup
 from cx_Freeze.command.bdist_msi import Binary, PyDialog, add_data, bdist_msi
 
 sys.path.insert(0, str(Path(__file__).parent))
-from control_galcon import APP_VERSION  # noqa: E402
+from control_galcon import APP_VERSION
 
 VERSION = APP_VERSION
 PRODUCT_NAME = "Galcon GL6100 Control"
@@ -48,8 +48,7 @@ class GalconBdistMsi(bdist_msi):
         add_data(
             self.db,
             "CustomAction",
-            [("StopGalconApps", 6, "StopGalconAppsScript",
-              "StopGalconApps")],
+            [("StopGalconApps", 6, "StopGalconAppsScript", "StopGalconApps")],
         )
         add_data(
             self.db,
@@ -76,10 +75,8 @@ class GalconBdistMsi(bdist_msi):
             self.db,
             "ControlCondition",
             [
-                ("ExitDialog", "LaunchMqttOnFinish", "Hide",
-                 'MaintenanceForm_Action="Remove"'),
-                ("ExitDialog", "LaunchOnFinish", "Hide",
-                 'MaintenanceForm_Action="Remove"'),
+                ("ExitDialog", "LaunchMqttOnFinish", "Hide", 'MaintenanceForm_Action="Remove"'),
+                ("ExitDialog", "LaunchOnFinish", "Hide", 'MaintenanceForm_Action="Remove"'),
             ],
         )
         dialog.checkbox(
@@ -108,20 +105,16 @@ class GalconBdistMsi(bdist_msi):
             self.db,
             "ControlEvent",
             [
-                ("ExitDialog", "Finish", "DoAction", "VSDCA_Launch",
-                 "LAUNCHAPP=1", 1),
-                ("ExitDialog", "Finish", "DoAction", "VSDCA_LaunchMqtt",
-                 "LAUNCHMQTT=1", 2),
+                ("ExitDialog", "Finish", "DoAction", "VSDCA_Launch", "LAUNCHAPP=1", 1),
+                ("ExitDialog", "Finish", "DoAction", "VSDCA_LaunchMqtt", "LAUNCHMQTT=1", 2),
             ],
         )
         add_data(
             self.db,
             "CustomAction",
             [
-                ("VSDCA_Launch", 226, "TARGETDIR",
-                 "[TARGETDIR]GalconControlGUI.exe"),
-                ("VSDCA_LaunchMqtt", 226, "TARGETDIR",
-                 "[TARGETDIR]GalconMqttTray.exe"),
+                ("VSDCA_Launch", 226, "TARGETDIR", "[TARGETDIR]GalconControlGUI.exe"),
+                ("VSDCA_LaunchMqtt", 226, "TARGETDIR", "[TARGETDIR]GalconMqttTray.exe"),
             ],
         )
         dialog.backbutton("< Back", "LaunchMqttOnFinish", active=False)
@@ -138,6 +131,7 @@ class GalconBdistMsi(bdist_msi):
         button = dialog.nextbutton("Finish", "Cancel", name="Finish")
         button.event("EndDialog", "Return", "1", 3)
 
+
 ARCH_TAG = {
     "AMD64": "x64",
     "ARM64": "arm64",
@@ -152,10 +146,21 @@ include_files = [
 ]
 
 build_exe_options = {
-    "packages": ["asyncio", "bleak", "paho", "pystray", "PIL", "tkinter",
-                 "queue", "threading", "json"],
+    "packages": [
+        "asyncio",
+        "bleak",
+        "paho",
+        "pystray",
+        "PIL",
+        "tkinter",
+        "queue",
+        "threading",
+        "json",
+        "aioesphomeapi",
+    ],
     "includes": [
         "control_galcon",
+        "esphome_ble",
         "http",
         "http.client",
         "PIL.Image",
@@ -171,18 +176,18 @@ build_exe_options = {
 
 shortcut_table = [
     (
-        "StartMenuShortcut",          # Shortcut
-        "ProgramMenuFolder",          # Directory_
-        SHORTCUT_NAME,                # Name
-        "TARGETDIR",                  # Component_
+        "StartMenuShortcut",  # Shortcut
+        "ProgramMenuFolder",  # Directory_
+        SHORTCUT_NAME,  # Name
+        "TARGETDIR",  # Component_
         "[TARGETDIR]GalconControlGUI.exe",  # Target
-        None,                         # Arguments
-        PRODUCT_NAME,                 # Description
-        None,                         # Hotkey
-        None,                         # Icon
-        None,                         # IconIndex
-        None,                         # ShowCmd
-        "TARGETDIR",                  # WkDir
+        None,  # Arguments
+        PRODUCT_NAME,  # Description
+        None,  # Hotkey
+        None,  # Icon
+        None,  # IconIndex
+        None,  # ShowCmd
+        "TARGETDIR",  # WkDir
     ),
     (
         "DesktopShortcut",
