@@ -1,0 +1,270 @@
+# Requirements implemented by this blueprint:
+# R1 - Mirror the Galcon zone remaining-time sensor into the matching
+#      Home Assistant shadow timer.
+# R2 - Start the matching shadow timer at the zone's Window 1 hour/minute when
+#      its weekday switch is on and rain-off allows irrigation.
+# R3 - Cancel the matching shadow timer when the zone's Galcon irrigation
+#      switch turns off.
+# R5 - Decrement the global rain-off counter once per day at midnight when
+#      1 < rain < 254.
+
+blueprint:
+  name: Galcon BT Irrigation
+  description: >-
+    Keeps Home Assistant timers in sync with a Galcon BT irrigation controller.
+    The Galcon BT does not report whether an irrigation zone is currently
+    running online, so this blueprint maintains a shadow Home Assistant timer
+    for each zone: the timer runs while the corresponding Galcon zone is
+    irrigating, and is cancelled when irrigation stops. The blueprint also
+    decrements the controller's rain-off counter once per day at midnight. This
+    single automation handles all four zones. Limitation: only the first
+    irrigation window (Window 1 hour and minute) is used for each zone; other
+    Galcon program windows are ignored.
+  domain: automation
+  author: Galcon Irrigation
+  homeassistant:
+    min_version: "2026.12.0"
+  input:
+    unit_basename:
+      name: Galcon BT unit basename
+      description: >-
+        The shared prefix of the Galcon BT entity IDs. Every zone sensor,
+        switch, and number is derived from this prefix.
+      default: galcon_gl6100
+      selector:
+        text:
+    zone_timer_1:
+      name: Zone 1 timer
+      description: The Home Assistant timer that shadows zone 1.
+      selector:
+        entity:
+          filter:
+            - domain: timer
+    zone_timer_2:
+      name: Zone 2 timer
+      description: The Home Assistant timer that shadows zone 2.
+      selector:
+        entity:
+          filter:
+            - domain: timer
+    zone_timer_3:
+      name: Zone 3 timer
+      description: The Home Assistant timer that shadows zone 3.
+      selector:
+        entity:
+          filter:
+            - domain: timer
+    zone_timer_4:
+      name: Zone 4 timer
+      description: The Home Assistant timer that shadows zone 4.
+      selector:
+        entity:
+          filter:
+            - domain: timer
+
+# Trigger variables are evaluated before the triggers are attached. The state
+# trigger cannot template entity_id, so filtered state_changed events are used
+# for R1/R3; the R2 template triggers also read the unit basename from here.
+trigger_variables:
+  unit_basename: !input unit_basename
+
+# Blueprint inputs are not template variables. Expose each input as an
+# automation variable so it can be used safely inside Jinja templates.
+variables:
+  unit_basename: !input unit_basename
+  timers:
+    - !input zone_timer_1
+    - !input zone_timer_2
+    - !input zone_timer_3
+    - !input zone_timer_4
+
+mode: queued
+max: 50
+max_exceeded: silent
+
+triggers:
+  # R1: Watch the remaining-time sensor of each zone.
+  # Home Assistant cannot expand a YAML loop into trigger definitions, so YAML
+  # anchors and merge keys share the common trigger keys and each trigger only
+  # supplies its derived entity ID.
+  - &zone_remaining
+    id: zone_state_changed
+    trigger: event
+    event_type: state_changed
+    event_data:
+      entity_id: "sensor.{{ unit_basename }}_zone_1_zone_1_remaining"
+  - <<: *zone_remaining
+    event_data:
+      entity_id: "sensor.{{ unit_basename }}_zone_2_zone_2_remaining"
+  - <<: *zone_remaining
+    event_data:
+      entity_id: "sensor.{{ unit_basename }}_zone_3_zone_3_remaining"
+  - <<: *zone_remaining
+    event_data:
+      entity_id: "sensor.{{ unit_basename }}_zone_4_zone_4_remaining"
+
+  # R2: Fire when the current time matches a zone's Window 1 schedule.
+  # One template trigger per zone avoids a shared false->true edge suppressing a
+  # later zone when schedules fall on consecutive minutes.
+  - id: schedule_zone_1
+    trigger: template
+    value_template: >-
+      {% set hour = states('number.' ~ unit_basename ~ '_zone_1_window_1_hour') | int(-1) %}
+      {% set minute = states('number.' ~ unit_basename ~ '_zone_1_window_1_minute') | int(-1) %}
+      {% set weekday = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'][now().weekday()] %}
+      {% set rain = states('number.' ~ unit_basename ~ '_rain_off') | float(0) %}
+      {{ hour >= 0 and minute >= 0
+         and now().hour == hour
+         and now().minute == minute
+         and is_state('switch.' ~ unit_basename ~ '_zone_1_' ~ weekday, 'on')
+         and not (0 < rain < 254) }}
+  - id: schedule_zone_2
+    trigger: template
+    value_template: >-
+      {% set hour = states('number.' ~ unit_basename ~ '_zone_2_window_1_hour') | int(-1) %}
+      {% set minute = states('number.' ~ unit_basename ~ '_zone_2_window_1_minute') | int(-1) %}
+      {% set weekday = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'][now().weekday()] %}
+      {% set rain = states('number.' ~ unit_basename ~ '_rain_off') | float(0) %}
+      {{ hour >= 0 and minute >= 0
+         and now().hour == hour
+         and now().minute == minute
+         and is_state('switch.' ~ unit_basename ~ '_zone_2_' ~ weekday, 'on')
+         and not (0 < rain < 254) }}
+  - id: schedule_zone_3
+    trigger: template
+    value_template: >-
+      {% set hour = states('number.' ~ unit_basename ~ '_zone_3_window_1_hour') | int(-1) %}
+      {% set minute = states('number.' ~ unit_basename ~ '_zone_3_window_1_minute') | int(-1) %}
+      {% set weekday = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'][now().weekday()] %}
+      {% set rain = states('number.' ~ unit_basename ~ '_rain_off') | float(0) %}
+      {{ hour >= 0 and minute >= 0
+         and now().hour == hour
+         and now().minute == minute
+         and is_state('switch.' ~ unit_basename ~ '_zone_3_' ~ weekday, 'on')
+         and not (0 < rain < 254) }}
+  - id: schedule_zone_4
+    trigger: template
+    value_template: >-
+      {% set hour = states('number.' ~ unit_basename ~ '_zone_4_window_1_hour') | int(-1) %}
+      {% set minute = states('number.' ~ unit_basename ~ '_zone_4_window_1_minute') | int(-1) %}
+      {% set weekday = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'][now().weekday()] %}
+      {% set rain = states('number.' ~ unit_basename ~ '_rain_off') | float(0) %}
+      {{ hour >= 0 and minute >= 0
+         and now().hour == hour
+         and now().minute == minute
+         and is_state('switch.' ~ unit_basename ~ '_zone_4_' ~ weekday, 'on')
+         and not (0 < rain < 254) }}
+
+  # R3: Watch the irrigation switch of each zone.
+  - &zone_switch
+    id: zone_state_changed
+    trigger: event
+    event_type: state_changed
+    event_data:
+      entity_id: "switch.{{ unit_basename }}_zone_1_zone_1"
+  - <<: *zone_switch
+    event_data:
+      entity_id: "switch.{{ unit_basename }}_zone_2_zone_2"
+  - <<: *zone_switch
+    event_data:
+      entity_id: "switch.{{ unit_basename }}_zone_3_zone_3"
+  - <<: *zone_switch
+    event_data:
+      entity_id: "switch.{{ unit_basename }}_zone_4_zone_4"
+
+  # R5: Global rain-off decrement, once per midnight.
+  - id: rain_off_midnight
+    trigger: time
+    at: "00:00:00"
+
+actions:
+  - variables:
+      # Derive the zone number from the entity that changed or from the scheduled
+      # trigger ID. Iterating 1-4 keeps the entity naming in one place and works
+      # for remaining sensors, switches, and the schedule triggers.
+      zone_number: >-
+        {% set eid = trigger.event.data.entity_id if trigger.event is defined else '' %}
+        {% set tid = trigger.id if trigger.id is defined else '' %}
+        {% set ns = namespace(zone=0) %}
+        {% for n in range(1, 5) %}
+          {% if eid == 'sensor.' ~ unit_basename ~ '_zone_' ~ n ~ '_zone_' ~ n ~ '_remaining'
+                or eid == 'switch.' ~ unit_basename ~ '_zone_' ~ n ~ '_zone_' ~ n
+                or tid == 'schedule_zone_' ~ n %}
+            {% set ns.zone = n %}
+          {% endif %}
+        {% endfor %}
+        {{ ns.zone }}
+
+  - choose:
+      # R1: A nonzero remaining-time value starts or resets that zone's shadow
+      # timer. timer.start with a duration always resets a running timer.
+      - conditions:
+          - condition: trigger
+            id: zone_state_changed
+          - condition: template
+            value_template: >-
+              {{ zone_number | int > 0
+                 and trigger.event.data.entity_id.endswith('_remaining')
+                 and trigger.event.data.new_state is not none
+                 and trigger.event.data.new_state.state | is_number
+                 and trigger.event.data.new_state.state | float(0) > 0 }}
+        sequence:
+          - action: timer.start
+            target:
+              entity_id: "{{ timers[(zone_number | int) - 1] }}"
+            data:
+              duration: "{{ trigger.event.data.new_state.state | float(0) }}"
+
+      # R2: A matching per-zone schedule trigger starts that zone's shadow timer.
+      # The weekday, Window 1 hour/minute, and rain-off checks are part of the
+      # template trigger, so no per-minute polling action is needed.
+      - conditions:
+          - condition: template
+            value_template: >-
+              {{ trigger.id is defined and trigger.id.startswith('schedule_zone_') }}
+        sequence:
+          - action: timer.start
+            target:
+              entity_id: "{{ timers[(zone_number | int) - 1] }}"
+            data:
+              duration: >-
+                {{ states(
+                     'number.' ~ unit_basename ~ '_zone_' ~ zone_number
+                     ~ '_zone_' ~ zone_number ~ '_program_duration'
+                   ) | float(0) * 60 }}
+
+      # R5: At midnight, decrement the global rain-off value by 1 when it is
+      # greater than 1 and less than 254.
+      - conditions:
+          - condition: trigger
+            id: rain_off_midnight
+          - condition: template
+            value_template: >-
+              {% set rain = states('number.' ~ unit_basename ~ '_rain_off') | float(0) %}
+              {{ rain > 1 and rain < 254 }}
+        sequence:
+          - action: number.set_value
+            target:
+              entity_id: "number.{{ unit_basename }}_rain_off"
+            data:
+              value: >-
+                {{ states('number.' ~ unit_basename ~ '_rain_off') | float(0) - 1 }}
+
+      # R3: Turning a Galcon irrigation switch from on to off cancels only that
+      # zone's shadow timer.
+      - conditions:
+          - condition: trigger
+            id: zone_state_changed
+          - condition: template
+            value_template: >-
+              {{ zone_number | int > 0
+                 and trigger.event.data.entity_id.startswith('switch.')
+                 and trigger.event.data.old_state is not none
+                 and trigger.event.data.new_state is not none
+                 and trigger.event.data.old_state.state == 'on'
+                 and trigger.event.data.new_state.state == 'off' }}
+        sequence:
+          - action: timer.cancel
+            target:
+              entity_id: "{{ timers[(zone_number | int) - 1] }}"
+    default: []
