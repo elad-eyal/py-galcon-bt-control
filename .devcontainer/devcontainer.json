@@ -7,7 +7,9 @@
     "features": {
         "ghcr.io/devcontainers/features/git:1": {},
         "ghcr.io/devcontainers/features/github-cli:1": {},
-        "ghcr.io/jsburckhardt/devcontainer-features/opencode:1": {},
+        "ghcr.io/jsburckhardt/devcontainer-features/opencode:1": {
+            "version": "latest"
+        },
         "ghcr.io/devcontainer-community/devcontainer-features/astral.sh-uv:1": {
             "shellautocompletion": true
         },
