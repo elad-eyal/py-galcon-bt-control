@@ -227,10 +227,9 @@ class LocalBleBackend:
 class EsphomeBleBackend:
     name = "esphome"
 
-    def __init__(self, args, log=None, debug=False):
+    def __init__(self, args, log=None):
         self.args = args
         self._log = log or (lambda _msg: None)
-        self.debug = bool(debug)
         try:
             from esphome_ble import EsphomeBleProxy
         except ModuleNotFoundError as exc:
@@ -247,12 +246,7 @@ class EsphomeBleBackend:
             address_type=getattr(args, "ble_address_type", DEFAULT_BLE_ADDRESS_TYPE),
             scan_mode=getattr(args, "esphome_scan_mode", DEFAULT_ESPHOME_SCAN_MODE),
             log=self._log,
-            debug=self.debug,
         )
-
-    def diagnostics(self):
-        diag = getattr(self._proxy, "diagnostics", None)
-        return diag() if callable(diag) else {"backend": "esphome"}
 
     async def stop(self):
         await self._proxy.stop()
@@ -264,12 +258,12 @@ class EsphomeBleBackend:
         return self._proxy.create_client(device, timeout=timeout, disconnected_callback=disconnected_callback)
 
 
-def _create_ble_backend(args, log=None, debug=False):
+def _create_ble_backend(args, log=None):
     backend = getattr(args, "ble_backend", DEFAULT_BLE_BACKEND)
     if backend == "local":
         return LocalBleBackend(args, log=log)
     if backend == "esphome":
-        return EsphomeBleBackend(args, log=log, debug=debug)
+        return EsphomeBleBackend(args, log=log)
     raise ValueError(f"unknown BLE backend: {backend!r}")
 
 
@@ -307,8 +301,7 @@ class GalconMqttBridge:
         self.ble_state = "disconnected"
         self.state_change_callback = None
         self.log_callback = None
-        self.debug_ble = bool(getattr(args, "debug_ble", False))
-        self.ble_backend = _create_ble_backend(args, log=self.log, debug=self.debug_ble)
+        self.ble_backend = _create_ble_backend(args, log=self.log)
         self.device = None
         self.status = bytes([0xFF]) + bytes(19)
         self.programs = {}
@@ -349,10 +342,6 @@ class GalconMqttBridge:
                 self.log_callback = None
         if sys.stdout is not None:
             print(line, flush=True)
-
-    def log_debug(self, message):
-        if self.debug_ble:
-            self.log(f"DEBUG {message}")
 
     def topic(self, suffix):
         return f"{self.prefix}/{suffix}"
@@ -599,24 +588,6 @@ class GalconMqttBridge:
             await self._disconnect_ble()
             raise
 
-    def _ble_diagnostics(self):
-        diag = getattr(self.ble_backend, "diagnostics", None)
-        if not callable(diag):
-            return ""
-        try:
-            data = diag()
-        except Exception as exc:  # noqa: BLE001
-            return f" diagnostics_error={type(exc).__name__}: {exc}"
-        if not data:
-            return ""
-        parts = []
-        for key in sorted(data):
-            value = data[key]
-            if value is None or value == "":
-                continue
-            parts.append(f"{key}={value}")
-        return (" " + " ".join(parts)) if parts else ""
-
     async def _open_ble_client(self):
         if self.stop_event.is_set():
             raise RuntimeError("MQTT bridge is stopping")
@@ -626,55 +597,29 @@ class GalconMqttBridge:
             try:
                 self.device = self.last_device
                 self._set_ble_state("connecting")
-                self.log_debug(
-                    "BLE connect attempt using cached device "
-                    f"address={getattr(self.device, 'address', None)!r} "
-                    f"address_type={getattr(self.device, 'address_type', None)!r} "
-                    f"timeout={self.args.ble_connect_timeout:.1f}s.{self._ble_diagnostics()}"
-                )
                 self.client = self.ble_backend.create_client(
                     self.device,
                     timeout=self.args.ble_connect_timeout,
                     disconnected_callback=self._on_ble_disconnected,
                 )
                 await self.client.connect()
-                self.log_debug(f"BLE connect succeeded using cached device.{self._ble_diagnostics()}")
             except Exception as exc:  # noqa: BLE001
-                self.log(
-                    "Cached BLE connection failed: "
-                    f"{type(exc).__name__}: {exc}; scanning again.{self._ble_diagnostics()}"
-                )
+                self.log(f"Cached BLE connection failed: {exc}; scanning again")
                 await self._disconnect_ble()
 
         if self.client is None:
             if self.stop_event.is_set():
                 raise RuntimeError("MQTT bridge is stopping")
             self._set_ble_state("scanning")
-            self.log_debug(
-                f"BLE scan starting mac={mac!r} scan_time={self.args.scan_time:.1f}s.{self._ble_diagnostics()}"
-            )
             self.device = await self.ble_backend.find_device(self.args.scan_time, mac=mac)
             if self.device is None:
-                self.log(f"BLE scan found no matching controller.{self._ble_diagnostics()}")
                 raise RuntimeError("Controller not found; press a controller button to wake it")
             self.last_device = self.device
-            self.log_debug(
-                "BLE scan selected device "
-                f"address={getattr(self.device, 'address', None)!r} "
-                f"name={getattr(self.device, 'name', None)!r} "
-                f"rssi={getattr(self.device, 'rssi', None)!r} "
-                f"address_type={getattr(self.device, 'address_type', None)!r}.{self._ble_diagnostics()}"
-            )
             self._set_ble_state("connecting")
             last_error = None
             for attempt in range(2):
                 if self.stop_event.is_set():
                     raise RuntimeError("MQTT bridge is stopping")
-                self.log_debug(
-                    "BLE connect attempt "
-                    f"attempt={attempt + 1}/2 address={getattr(self.device, 'address', None)!r} "
-                    f"timeout={self.args.ble_connect_timeout:.1f}s.{self._ble_diagnostics()}"
-                )
                 self.client = self.ble_backend.create_client(
                     self.device,
                     timeout=self.args.ble_connect_timeout,
@@ -682,14 +627,9 @@ class GalconMqttBridge:
                 )
                 try:
                     await self.client.connect()
-                    self.log_debug(f"BLE connect succeeded on attempt {attempt + 1}/2.{self._ble_diagnostics()}")
                     break
                 except Exception as exc:  # noqa: BLE001
                     last_error = exc
-                    self.log_debug(
-                        "BLE connect attempt failed "
-                        f"attempt={attempt + 1}/2 error={type(exc).__name__}: {exc}.{self._ble_diagnostics()}"
-                    )
                     await self._disconnect_ble()
                     if attempt == 0:
                         self.log("BLE connect timed out/failed; retrying the discovered device...")
@@ -701,10 +641,9 @@ class GalconMqttBridge:
         client, self.client = self.client, None
         if client is not None:
             try:
-                self.log_debug(f"BLE disconnect requested.{self._ble_diagnostics()}")
                 await client.disconnect()
             except Exception as exc:  # noqa: BLE001
-                self.log(f"BLE disconnect failed: {type(exc).__name__}: {exc}.{self._ble_diagnostics()}")
+                self.log(f"BLE disconnect failed: {exc}")
         self._set_ble_state("disconnected")
 
     def _on_ble_disconnected(self, client):
@@ -712,7 +651,7 @@ class GalconMqttBridge:
 
     def _handle_ble_disconnected(self, client):
         if self.client is client and not client.is_connected:
-            self.log(f"BLE link was closed by remote/proxy.{self._ble_diagnostics()}")
+            self.log("BLE link was closed")
             self._set_ble_state("disconnected")
 
     def _reset_idle_disconnect(self):
@@ -1769,18 +1708,6 @@ def main():
         "--ble-connect-timeout", type=float, help="Seconds allowed for Windows/Bleak BLE connect; default 60"
     )
     parser.add_argument(
-        "--debug",
-        action="store_true",
-        default=None,
-        help="Enable verbose debug logging (includes BLE/ESPHome diagnostics)",
-    )
-    parser.add_argument(
-        "--debug-ble",
-        action="store_true",
-        default=None,
-        help="Enable verbose BLE/ESPHome diagnostic logging",
-    )
-    parser.add_argument(
         "--no-initial-refresh",
         action="store_false",
         dest="initial_refresh",
@@ -1815,8 +1742,6 @@ def main():
         "idle_grace",
         "ble_connect_timeout",
         "initial_refresh",
-        "debug",
-        "debug_ble",
         "reconnect_delay",
     ):
         if getattr(args, name) is None and name in config:
@@ -1841,8 +1766,6 @@ def main():
     if args.ble_connect_timeout <= 0:
         parser.error("--ble-connect-timeout must be positive")
     args.initial_refresh = args.initial_refresh if args.initial_refresh is not None else True
-    args.debug = bool(args.debug)
-    args.debug_ble = bool(args.debug_ble) or args.debug
     args.reconnect_delay = args.reconnect_delay if args.reconnect_delay is not None else 10.0
     if not args.mqtt_host:
         parser.error("--mqtt-host is required (or set mqtt_host in galcon_mqtt.json)")

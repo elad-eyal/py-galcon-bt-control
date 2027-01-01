@@ -8,7 +8,6 @@ It is optional: the local bleak backend does not import it.
 from __future__ import annotations
 
 import asyncio
-import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
@@ -21,12 +20,6 @@ from aioesphomeapi.model import BluetoothScannerStateResponse
 def _log(log: Callable[[str], None] | None, message: str) -> None:
     if log is not None:
         log(message)
-
-
-def _age_seconds(value: float | None) -> float | None:
-    if value is None:
-        return None
-    return round(max(0.0, time.monotonic() - value), 1)
 
 
 def mac_to_int(mac: str, *, byteorder: str = "big") -> int:
@@ -133,7 +126,6 @@ class EsphomeBleProxy:
         address_type: str = "auto",
         scan_mode: str = "active",
         log: Callable[[str], None] | None = None,
-        debug: bool = False,
     ) -> None:
         self.host = host
         self.port = int(port)
@@ -143,7 +135,6 @@ class EsphomeBleProxy:
         self.address_type = self._normalize_address_type(address_type)
         self.scan_mode = self._normalize_scan_mode(scan_mode)
         self._log_callback = log
-        self._debug = bool(debug)
         self._api: APIClient | None = None
         self._connect_lock = asyncio.Lock()
         self._feature_flags = 0
@@ -157,19 +148,6 @@ class EsphomeBleProxy:
         self._scan_wanted_name: str = ""
         self._scan_found: EsphomeBleDevice | None = None
         self._scan_fallback: EsphomeBleDevice | None = None
-        self._session_id = 0
-        self._last_adv_at: float | None = None
-        self._last_target_adv_at: float | None = None
-        self._adv_count = 0
-        self._target_adv_count = 0
-        self._last_connect_started_at: float | None = None
-        self._last_connect_finished_at: float | None = None
-        self._last_connect_outcome: str | None = None
-        self._last_scan_started_at: float | None = None
-        self._last_scan_finished_at: float | None = None
-        self._last_scan_outcome: str | None = None
-        self._last_scan_adv_count = 0
-        self._last_scan_target_adv_count = 0
 
     @property
     def api(self) -> APIClient:
@@ -183,10 +161,6 @@ class EsphomeBleProxy:
 
     def _log(self, message: str) -> None:
         _log(self._log_callback, message)
-
-    def _debug_log(self, message: str) -> None:
-        if self._debug:
-            self._log(f"DEBUG {message}")
 
     @staticmethod
     def _normalize_address_type(value: str | int) -> str:
@@ -215,24 +189,6 @@ class EsphomeBleProxy:
             return 0
         return int(discovered)
 
-    def diagnostics(self) -> dict[str, Any]:
-        return {
-            "session_id": self._session_id,
-            "api_connected": bool(self._api is not None and self._api.is_connected),
-            "adv_subscription": self._remove_adv_callback is not None,
-            "adv_seen": self._adv_count,
-            "target_adv_seen": self._target_adv_count,
-            "last_adv_age_s": _age_seconds(self._last_adv_at),
-            "last_target_adv_age_s": _age_seconds(self._last_target_adv_at),
-            "last_scan_started_age_s": _age_seconds(self._last_scan_started_at),
-            "last_scan_outcome": self._last_scan_outcome,
-            "last_scan_adv_count": self._last_scan_adv_count,
-            "last_scan_target_adv_count": self._last_scan_target_adv_count,
-            "last_connect_started_age_s": _age_seconds(self._last_connect_started_at),
-            "last_connect_outcome": self._last_connect_outcome,
-            "scanner_mode": getattr(self._scanner_mode, "name", self._scanner_mode),
-        }
-
     async def start(self) -> None:
         await self.ensure_connected()
 
@@ -247,7 +203,6 @@ class EsphomeBleProxy:
         if self._remove_adv_callback is not None:
             return
         self._remove_adv_callback = api.subscribe_bluetooth_le_raw_advertisements(self._on_advertisements)
-        self._debug_log(f"ESPHome advertisement subscription registered (session_id={self._session_id})")
 
     def _stop_adv_subscription(self) -> None:
         remove = self._remove_adv_callback
@@ -255,7 +210,6 @@ class EsphomeBleProxy:
         if remove is not None:
             try:
                 remove()
-                self._debug_log(f"ESPHome advertisement subscription removed (session_id={self._session_id})")
             except Exception as exc:  # noqa: BLE001
                 self._log(f"ESPHome advertisement unsubscribe failed: {exc}")
         self._seen_devices.clear()
@@ -282,28 +236,10 @@ class EsphomeBleProxy:
             prev = self._seen_devices.get(address_int)
             if prev is None or device.rssi >= prev.rssi:
                 self._seen_devices[address_int] = device
-            self._adv_count += 1
-            self._last_adv_at = time.monotonic()
-            matches_mac = self._scan_wanted_mac == address_int
-            matches_name = bool(self._scan_wanted_name) and self._scan_wanted_name in device.name.lower()
-            if matches_mac or (matches_name and self._scan_wanted_mac is None):
-                self._target_adv_count += 1
-                self._last_target_adv_at = self._last_adv_at
-                if self._scan_event is not None:
-                    self._last_scan_target_adv_count += 1
-                    self._debug_log(
-                        "ESPHome advertisement matched target "
-                        f"address={device.address} name={device.name!r} rssi={device.rssi} "
-                        f"address_type={device.address_type} session_id={self._session_id}"
-                    )
             if self._scan_event is None:
                 continue
-            if self._debug and self._adv_count % 200 == 0:
-                self._debug_log(
-                    "ESPHome advertisements received "
-                    f"count={self._adv_count} unique={len(self._seen_devices)} "
-                    f"last={device.address} session_id={self._session_id}"
-                )
+            matches_mac = self._scan_wanted_mac == address_int
+            matches_name = bool(self._scan_wanted_name) and self._scan_wanted_name in device.name.lower()
             if matches_mac:
                 self._scan_found = device
                 self._signal_found()
@@ -316,18 +252,8 @@ class EsphomeBleProxy:
 
     def _on_connection_closed(self, event: Any) -> None:
         self._signal_found()
-        reason = getattr(event, "reason", None)
-        expected = bool(getattr(event, "expected_disconnect", False))
-        message = (
-            "ESPHome API connection closed "
-            f"(expected={expected}, reason={reason!r}, session_id={self._session_id}, "
-            f"adv_subscription={self._remove_adv_callback is not None}, "
-            f"last_adv_age_s={_age_seconds(self._last_adv_at)})"
-        )
-        if expected:
-            self._debug_log(message)
-        else:
-            self._log(message)
+        if not event.expected_disconnect:
+            self._log(f"ESPHome API connection closed ({event.reason!r}); will reconnect on demand")
 
     async def _disconnect_api(self) -> None:
         api, self._api = self._api, None
@@ -357,11 +283,7 @@ class EsphomeBleProxy:
                 password=self.password,
                 noise_psk=self.noise_psk,
             )
-            self._session_id += 1
-            self._log(
-                "Connecting to ESPHome API at "
-                f"{self.host}:{self.port} (session_id={self._session_id}, noise_psk={'set' if self.noise_psk else 'none'})"
-            )
+            self._log(f"Connecting to ESPHome API at {self.host}:{self.port}")
             self._api = api
             try:
                 await api.connect(login=True)
@@ -378,11 +300,7 @@ class EsphomeBleProxy:
                 raise
             name = getattr(info, "name", "") or self.host
             version = getattr(info, "esphome_version", "")
-            self._log(
-                "ESPHome API connected to "
-                f"{name} ({version}, session_id={self._session_id}, api_version={getattr(api, 'api_version', None)}, "
-                f"feature_flags=0x{self._feature_flags:x}, adv_subscription={self._remove_adv_callback is not None})"
-            )
+            self._log(f"ESPHome API connected to {name} ({version})")
 
     async def stop(self) -> None:
         async with self._connect_lock:
@@ -423,23 +341,8 @@ class EsphomeBleProxy:
         self._scan_wanted_name = self.name_hint.lower()
         self._scan_found = None
         self._scan_fallback = None
-        self._last_scan_started_at = time.monotonic()
-        self._last_scan_finished_at = None
-        self._last_scan_outcome = None
-        self._last_scan_adv_count = 0
-        self._last_scan_target_adv_count = 0
-        started_total = self._adv_count
-        started_target = self._target_adv_count
         try:
             self._log(f"Scanning for Galcon via ESPHome proxy ({self.host}) for {scan_time:.0f}s")
-            self._debug_log(
-                "ESPHome scan start "
-                f"session_id={self._session_id} wanted_mac={mac or 'name-hint'} "
-                f"wanted_name={self._scan_wanted_name!r} requested_mode={requested.name.lower()} "
-                f"previous_mode={getattr(previous_mode, 'name', previous_mode)} "
-                f"adv_subscription={self._remove_adv_callback is not None} "
-                f"last_adv_age_s={_age_seconds(self._last_adv_at)} total_adv_seen={self._adv_count}"
-            )
             api.bluetooth_scanner_set_mode(requested)  # sync
             self._scanner_mode = requested
             try:
@@ -456,9 +359,6 @@ class EsphomeBleProxy:
             found = self._scan_found or self._scan_fallback
             self._scan_found = None
             self._scan_fallback = None
-            self._last_scan_adv_count = self._adv_count - started_total
-            self._last_scan_target_adv_count = self._target_adv_count - started_target
-            self._last_scan_finished_at = time.monotonic()
             if self._api is api and api.is_connected:
                 restore = previous_mode if previous_mode is not None else BluetoothScannerMode.PASSIVE
                 try:
@@ -468,21 +368,9 @@ class EsphomeBleProxy:
                     self._log(f"Failed to restore ESPHome scanner mode: {exc}")
 
         if found is not None:
-            self._last_scan_outcome = "found"
-            self._log(
-                f"Found {found} (scan_adv={self._last_scan_adv_count}, "
-                f"scan_target_adv={self._last_scan_target_adv_count}, session_id={self._session_id})"
-            )
+            self._log(f"Found {found}")
             if found.rssi < -80:
                 self._log("WARNING: weak signal; the link may drop mid-session.")
-        else:
-            self._last_scan_outcome = "not_found"
-            self._log(
-                "ESPHome scan completed without a matching device "
-                f"(scan_adv={self._last_scan_adv_count}, scan_target_adv={self._last_scan_target_adv_count}, "
-                f"adv_subscription={self._remove_adv_callback is not None}, api_connected={api.is_connected}, "
-                f"last_adv_age_s={_age_seconds(self._last_adv_at)}, session_id={self._session_id})"
-            )
         return found
 
     def create_client(
@@ -553,19 +441,6 @@ class EsphomeBleClient:
         self._api = api
         self._remove_api_closed_cb = api.add_connection_closed_callback(self._on_api_closed)
         connection_error = 0
-        started = time.monotonic()
-        self._proxy._last_connect_started_at = started
-        self._proxy._last_connect_finished_at = None
-        self._proxy._last_connect_outcome = "in_progress"
-        addr_type = self._proxy.configured_address_type(self._device.address_type)
-        self._log(
-            "ESPHome BLE connect start "
-            f"address={self._device.address} address_type={addr_type} "
-            f"timeout={self._timeout:.1f}s feature_flags=0x{self._proxy.feature_flags:x} "
-            f"session_id={self._proxy._session_id} api_connected={api.is_connected} "
-            f"adv_subscription={self._proxy._remove_adv_callback is not None} "
-            f"last_adv_age_s={_age_seconds(self._proxy._last_adv_at)}"
-        )
 
         def on_state(connected: bool, mtu: int, error: int) -> None:
             nonlocal connection_error
@@ -574,17 +449,8 @@ class EsphomeBleClient:
             connection_error = error
             if connected:
                 self._connected = True
-                self._proxy._debug_log(
-                    "ESPHome BLE connect state callback "
-                    f"connected=True mtu={mtu} error={error} address={self._device.address} "
-                    f"session_id={self._proxy._session_id}"
-                )
             else:
-                self._log(
-                    "ESPHome BLE link to "
-                    f"{self._device.address} closed (mtu={mtu}, error={error}, "
-                    f"session_id={self._proxy._session_id}, api_connected={bool(self._api and self._api.is_connected)})"
-                )
+                self._log(f"ESPHome BLE link to {self._device.address} closed (mtu={mtu}, error={error})")
                 self._handle_disconnect()
 
         try:
@@ -595,7 +461,7 @@ class EsphomeBleClient:
                 on_state,
                 timeout=self._timeout,
                 feature_flags=self._proxy.feature_flags,
-                address_type=addr_type,
+                address_type=self._proxy.configured_address_type(self._device.address_type),
             )
             if self._api is api:
                 self._remove_connect_cb = remove
@@ -610,53 +476,21 @@ class EsphomeBleClient:
                     self._char_handles[normalize_uuid(char.uuid)] = int(char.handle)
             if not self._char_handles:
                 raise RuntimeError("ESPHome BLE service discovery returned no characteristics")
-            self._proxy._last_connect_outcome = "connected"
-            self._proxy._last_connect_finished_at = time.monotonic()
-            self._log(
-                "ESPHome BLE connected to "
-                f"{self._device.address} ({len(self._char_handles)} chars, "
-                f"elapsed={self._proxy._last_connect_finished_at - started:.1f}s, session_id={self._proxy._session_id})"
-            )
-        except (Exception, asyncio.CancelledError) as exc:
-            self._proxy._last_connect_outcome = f"{type(exc).__name__}: {exc}"
-            self._proxy._last_connect_finished_at = time.monotonic()
-            self._log(
-                "ESPHome BLE connect failed "
-                f"address={self._device.address} elapsed={self._proxy._last_connect_finished_at - started:.1f}s "
-                f"error={type(exc).__name__}: {exc} session_id={self._proxy._session_id} "
-                f"api_connected={bool(self._api and self._api.is_connected)} "
-                f"adv_subscription={self._proxy._remove_adv_callback is not None} "
-                f"last_adv_age_s={_age_seconds(self._proxy._last_adv_at)}"
-            )
+            self._log(f"ESPHome BLE connected to {self._device.address} ({len(self._char_handles)} chars)")
+        except (Exception, asyncio.CancelledError):
             await self.disconnect()
             raise
 
     async def disconnect(self) -> None:
         api = self._api
-        was_connected = self.is_connected
-        had_connect_cb = self._remove_connect_cb is not None
-        self._proxy._debug_log(
-            "ESPHome BLE disconnect start "
-            f"address={self._device.address} was_connected={was_connected} "
-            f"had_connect_callback={had_connect_cb} session_id={self._proxy._session_id} "
-            f"api_connected={bool(api is not None and api.is_connected)}"
-        )
         try:
             if api is not None and api.is_connected and self._remove_connect_cb is not None:
                 await api.bluetooth_device_disconnect(self._device.address_int)
         except asyncio.CancelledError:
-            self._log(
-                "ESPHome BLE disconnect cancelled; forcing API disconnect "
-                f"(address={self._device.address}, session_id={self._proxy._session_id})"
-            )
             api.force_disconnect()
             raise
         except Exception as exc:  # noqa: BLE001
-            self._log(
-                "ESPHome BLE disconnect failed: "
-                f"{type(exc).__name__}: {exc} (address={self._device.address}, "
-                f"session_id={self._proxy._session_id}, api_connected={bool(api is not None and api.is_connected)})"
-            )
+            self._log(f"ESPHome BLE disconnect failed: {exc}")
             api.force_disconnect()
         finally:
             self._handle_disconnect()
