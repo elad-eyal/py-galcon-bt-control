@@ -1,0 +1,1 @@
+implement DESIGN_DOC_GL7001.md
