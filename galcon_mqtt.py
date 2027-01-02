@@ -52,6 +52,8 @@ from control_galcon import (
     DAY_NAMES,
     DEFAULT_SEASONAL_PERCENT,
     GITHUB_REPO,
+    MODEL_GL6100,
+    MODEL_GL7001,
     NAME_HINT,
     REPAIR_HINT,
     SEASONAL_DISABLED_PERCENT,
@@ -68,9 +70,12 @@ from control_galcon import (
     find_device,
     load_saved_mac,
     modify_schedule,
+    protocol_for,
     read_schedule,
     write_char,
 )
+
+import gl7001_protocol
 
 DEFAULT_PREFIX = "galcon_gl6100"
 ZONE_COUNT = 4
@@ -204,22 +209,25 @@ def build_zone_command_payload(zone, value, default_minutes=1):
 class LocalBleBackend:
     name = "local"
 
-    def __init__(self, args, log=None):
+    def __init__(self, args, log=None, model=MODEL_GL6100):
         self.args = args
+        self.model = model
         self._log = log or (lambda _msg: None)
 
     async def stop(self):
         return None
 
     async def find_device(self, scan_time, mac=None):
-        return await find_device(scan_time, mac=mac)
+        return await find_device(scan_time, mac=mac, model=self.model)
 
     def create_client(self, device, timeout, disconnected_callback):
+        proto = protocol_for(self.model)
+        services = [proto.SERVICE_UUID] if proto.SERVICE_UUID else None
         return __import__("bleak", fromlist=["BleakClient"]).BleakClient(
             device,
             timeout=timeout,
             disconnected_callback=disconnected_callback,
-            services=[SERVICE_UUID],
+            services=services,
             winrt={"use_cached_services": False},
         )
 
@@ -227,8 +235,9 @@ class LocalBleBackend:
 class EsphomeBleBackend:
     name = "esphome"
 
-    def __init__(self, args, log=None):
+    def __init__(self, args, log=None, model=MODEL_GL6100):
         self.args = args
+        self.model = model
         self._log = log or (lambda _msg: None)
         try:
             from esphome_ble import EsphomeBleProxy
@@ -242,7 +251,7 @@ class EsphomeBleBackend:
             port=args.esphome_port,
             noise_psk=getattr(args, "esphome_noise_psk", None) or None,
             password=getattr(args, "esphome_password", None) or None,
-            name_hint=NAME_HINT,
+            name_hint=protocol_for(self.model).NAME_HINT,
             address_type=getattr(args, "ble_address_type", DEFAULT_BLE_ADDRESS_TYPE),
             scan_mode=getattr(args, "esphome_scan_mode", DEFAULT_ESPHOME_SCAN_MODE),
             log=self._log,
@@ -258,12 +267,12 @@ class EsphomeBleBackend:
         return self._proxy.create_client(device, timeout=timeout, disconnected_callback=disconnected_callback)
 
 
-def _create_ble_backend(args, log=None):
+def _create_ble_backend(args, log=None, model=MODEL_GL6100):
     backend = getattr(args, "ble_backend", DEFAULT_BLE_BACKEND)
     if backend == "local":
-        return LocalBleBackend(args, log=log)
+        return LocalBleBackend(args, log=log, model=model)
     if backend == "esphome":
-        return EsphomeBleBackend(args, log=log)
+        return EsphomeBleBackend(args, log=log, model=model)
     raise ValueError(f"unknown BLE backend: {backend!r}")
 
 
@@ -301,17 +310,26 @@ class GalconMqttBridge:
         self.ble_state = "disconnected"
         self.state_change_callback = None
         self.log_callback = None
-        self.ble_backend = _create_ble_backend(args, log=self.log)
+        self.ble_backend = _create_ble_backend(args, log=self.log, model=getattr(args, "model", MODEL_GL6100))
         self.device = None
-        self.status = bytes([0xFF]) + bytes(19)
+        self.model = getattr(args, "model", MODEL_GL6100)
+        self.proto = protocol_for(self.model)
+        self.zone_count = 1 if self.model == MODEL_GL7001 else 4
+        self.status = bytes([0x58, 0, 0, 0, 0, 0, 0]) if self.model == MODEL_GL7001 else bytes([0xFF]) + bytes(19)
         self.programs = {}
         self.pending_program_baselines = {}
         self.pending_day_changes = {}
         self.pending_duration_changes = {}
         self.pending_window_changes = {}
-        self.manual_durations = {zone: DEFAULT_MANUAL_DURATION for zone in range(1, ZONE_COUNT + 1)}
-        self.seasonal_percent = DEFAULT_SEASONAL_PERCENT
-        self.seasonal_enabled = False
+        self.manual_durations = {zone: DEFAULT_MANUAL_DURATION for zone in range(1, self.zone_count + 1)}
+        if self.model == MODEL_GL7001:
+            # GL7001 hardware does not support seasonal adjustment; it is
+            # exposed as always 100%, read-only.
+            self.seasonal_percent = gl7001_protocol.SEASONAL_ALWAYS_PERCENT
+            self.seasonal_enabled = gl7001_protocol.SEASONAL_ALWAYS_ENABLED
+        else:
+            self.seasonal_percent = DEFAULT_SEASONAL_PERCENT
+            self.seasonal_enabled = False
         self.rainoff_days = 0
         self.pending_seasonal_percent = None
         self.pending_rainoff_days = None
@@ -487,7 +505,7 @@ class GalconMqttBridge:
         self.loop.call_soon_threadsafe(self._publish_mqtt_connection_state)
 
     def _publish_mqtt_connection_state(self):
-        for zone in range(1, ZONE_COUNT + 1):
+        for zone in range(1, self.zone_count + 1):
             self._publish_pending_program_flag(zone)
         self._publish_pending_device_flag()
         self._publish("availability", "online")
@@ -577,7 +595,12 @@ class GalconMqttBridge:
             client = self.client
             if client is None or self.stop_event.is_set():
                 raise RuntimeError("MQTT bridge is stopping")
-            await client.start_notify(CHAR_STATUS, self._on_status_notify)
+            await client.start_notify(self.proto.CHAR_STATUS, self._on_status_notify)
+            if self.model == MODEL_GL7001:
+                try:
+                    await client.start_notify(gl7001_protocol.CHAR_PROGRAM, self._on_status_notify)
+                except Exception:  # noqa: BLE001
+                    pass  # program notify is optional on GL7001
             if not client.is_connected:
                 raise RuntimeError("BLE link closed during setup")
             self._set_ble_state("connected")
@@ -712,12 +735,13 @@ class GalconMqttBridge:
             if client is None or not client.is_connected:
                 raise RuntimeError("BLE link is disconnected")
             self.status_event.clear()
-            await client.write_gatt_char(CHAR_POLL, STATUS_POLL, response=True)
+            poll_frame = gl7001_protocol.SESSION_REFRESH if self.model == MODEL_GL7001 else STATUS_POLL
+            await client.write_gatt_char(self.proto.CHAR_POLL, poll_frame, response=True)
             try:
                 await asyncio.wait_for(self.status_event.wait(), timeout=1.0)
                 value = self.status
             except asyncio.TimeoutError:
-                value = bytes(await client.read_gatt_char(CHAR_STATUS))
+                value = bytes(await client.read_gatt_char(self.proto.CHAR_STATUS))
             if value is not None and any(value):
                 self.status = value
         self._publish_status(self.status)
@@ -725,6 +749,44 @@ class GalconMqttBridge:
     def _publish_status(self, value):
         if not value or not any(value):
             return
+        if self.model == MODEL_GL7001:
+            decoded = gl7001_protocol.decode_status(value)
+            if decoded is None:
+                self.log(f"Ignoring invalid GL7001 status frame: {value.hex() if value else 'empty'}")
+                self._publish("status", "unknown")
+                self._publish("active_zone", 0)
+                self._publish("active_zones", "[]")
+                self._publish("error", "Invalid GL7001 status frame", retain=False)
+                return
+            self.last_status_at = time.monotonic()
+            is_open = decoded["is_open"]
+            self.active_zone = 1 if is_open else None
+            self.active_zones = [1] if is_open else []
+            self.remaining_by_zone = {1: decoded["remaining_seconds"]} if is_open else {}
+            self.remaining_seconds = decoded["remaining_seconds"] if is_open else 0
+            active = self.active_zone
+            self._publish("status", "idle" if not self.active_zones else "running")
+            self._publish("active_zone", active or 0)
+            self._publish("active_zones", json.dumps(self.active_zones))
+            zone_remaining = self.remaining_by_zone.get(1, 0)
+            is_active = 1 in self.active_zones and zone_remaining > 0
+            self._publish("zone/1/state", "ON" if is_active else "OFF")
+            self._publish("zone/1/remaining", zone_remaining if is_active else 0)
+            # Seasonal adjustment is always 100%, read-only for GL7001.
+            if self.pending_seasonal_percent is None:
+                self._publish("device/seasonal", gl7001_protocol.SEASONAL_ALWAYS_PERCENT)
+                self._publish("device/seasonal/enabled", "OFF")
+            # Battery low from status byte0 bit 0x04.
+            self._publish("battery/low", "ON" if decoded["battery_low"] else "OFF")
+            # Rain off from status byte 6.
+            self.rainoff_days = decoded["rainoff_days"]
+            if self.pending_rainoff_days is None:
+                self._publish("device/rainoff", self.rainoff_days)
+            self._publish("device/valve_count", gl7001_protocol.VALVE_COUNT)
+            self._publish("last_update", utc_now())
+            self._publish("error", "", retain=True)
+            return
+
         zone_times = decode_active_zones(value)
         if zone_times == []:
             self.active_zone = None
@@ -796,10 +858,10 @@ class GalconMqttBridge:
     async def _poll_programs(self):
         async with self.command_lock:
             client = self.client
-            for zone in range(1, ZONE_COUNT + 1):
+            for zone in range(1, self.zone_count + 1):
                 if client is None or not client.is_connected:
                     raise RuntimeError("BLE link is disconnected")
-                record = await read_schedule(client, zone, display=False)
+                record = await read_schedule(client, zone, display=False, model=self.model)
                 if not client.is_connected:
                     raise RuntimeError("BLE link closed while reading programs")
                 if record:
@@ -902,6 +964,34 @@ class GalconMqttBridge:
                         await self._disconnect_ble()
 
     async def _set_zone(self, zone, value):
+        if self.model == MODEL_GL7001:
+            if zone != 1:
+                raise ValueError("GL7001 is single-zone; only zone 1 exists.")
+            minutes = self.manual_durations.get(1, DEFAULT_MANUAL_DURATION)
+            normalized = value.strip().upper()
+            if normalized in ("OFF", "0", "CLOSE"):
+                payload = gl7001_protocol.build_close()
+            elif ":" in value:
+                command, raw_minutes = value.split(":", 1)
+                if command.strip().upper() not in ("ON", "OPEN"):
+                    raise ValueError("zone command must be ON, OFF, OPEN:n, or CLOSE")
+                minutes = int(raw_minutes)
+                if not 1 <= minutes <= 255:
+                    raise ValueError("manual duration must be 1-255 minutes")
+            elif normalized in ("ON", "OPEN", "1"):
+                minutes = minutes
+            else:
+                raise ValueError("zone command must be ON, OFF, OPEN:n, or CLOSE")
+            payload = gl7001_protocol.build_open_timed_minutes(minutes)
+            if minutes is not None:
+                self.log(f"Zone 1 manual watering requested for {minutes} minutes")
+            async with self.command_lock:
+                await self._write_ble_command(gl7001_protocol.CHAR_CONTROL, payload, f"ZONE 1 {value}")
+            await asyncio.sleep(1.0)
+            await self._poll_status()
+            return
+        if not 1 <= zone <= ZONE_COUNT:
+            raise ValueError("zone must be 1-4")
         payload, minutes = build_zone_command_payload(
             zone, value, self.manual_durations.get(zone, DEFAULT_MANUAL_DURATION)
         )
@@ -912,15 +1002,11 @@ class GalconMqttBridge:
         await asyncio.sleep(1.0)
         await self._poll_status()
 
-    async def _write_ble_command(self, characteristic, payload, label):
-        if self.ble_backend.name == "esphome":
-            # A lost acknowledgement does not mean the controller missed the write.
-            await self.client.write_gatt_char(characteristic, payload, response=True)
-            return True
-        return await write_char(self.client, characteristic, payload, label)
-
     def _set_manual_duration(self, zone, value):
-        if not 1 <= zone <= ZONE_COUNT:
+        if self.model == MODEL_GL7001:
+            if zone != 1:
+                raise ValueError("GL7001 is single-zone; only zone 1 exists.")
+        elif not 1 <= zone <= ZONE_COUNT:
             raise ValueError("zone must be 1-4")
         minutes = int(value)
         if not 1 <= minutes <= 255:
@@ -929,7 +1015,70 @@ class GalconMqttBridge:
         self._publish(f"zone/{zone}/manual_duration", minutes)
         self.log(f"Zone {zone} manual duration set to {minutes} minutes")
 
+    async def _write_ble_command(self, characteristic, payload, label):
+        if self.ble_backend.name == "esphome":
+            # A lost acknowledgement does not mean the controller missed the write.
+            await self.client.write_gatt_char(characteristic, payload, response=True)
+            return True
+        return await write_char(self.client, characteristic, payload, label)
+
+    async def _poke_and_verify_idle(self):
+        """Section 9.8 pre-write checks for GL7001: poke e8680201, wait ~1.2 s,
+        read status e8680102, and require idle/unlocked/non-Rain-Off before
+        writing a program record."""
+        client = self.client
+        poll_frame = gl7001_protocol.SESSION_REFRESH
+        await client.write_gatt_char(gl7001_protocol.CHAR_POLL, poll_frame, response=True)
+        await asyncio.sleep(1.2)
+        status = bytes(await client.read_gatt_char(gl7001_protocol.CHAR_STATUS))
+        decoded = gl7001_protocol.decode_status(status)
+        if decoded is None:
+            raise RuntimeError("GL7001 status invalid after poke; cannot write program")
+        if decoded["is_open"]:
+            raise RuntimeError("GL7001 valve is open; not writing program while a run is active")
+        if decoded["is_locked"]:
+            raise RuntimeError("GL7001 is locked; not writing program while locked")
+        if decoded["rainoff_days"]:
+            raise RuntimeError("GL7001 Rain Off is active; not writing program while paused")
+
     async def _set_program(self, zone, text):
+        if self.model == MODEL_GL7001:
+            if zone != 1:
+                raise ValueError("GL7001 is single-zone; only zone 1 exists.")
+            try:
+                changes = json.loads(text)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"program command must be JSON: {exc}") from exc
+            if not isinstance(changes, dict):
+                raise TypeError("program command must be a JSON object")
+            raw_record = changes.get("record")
+            if raw_record is not None:
+                try:
+                    updated = bytes.fromhex(str(raw_record))
+                except ValueError as exc:
+                    raise ValueError("program record must be hexadecimal") from exc
+                if len(updated) != 20:
+                    raise ValueError("program record must contain exactly 20 bytes")
+            else:
+                record = self.programs.get(zone)
+                if record is None:
+                    record = await read_schedule(self.client, zone, display=False, model=self.model)
+                if record is None:
+                    raise RuntimeError(f"could not read zone {zone} program")
+                updated = self._apply_gl7001_program_changes(record, changes)
+            async with self.command_lock:
+                # Section 9.8 pre-write checks: poke, require idle/unlocked,
+                # then write within ~6 s of the poke.
+                if self.model == MODEL_GL7001:
+                    await self._poke_and_verify_idle()
+                if not await self._write_ble_command(
+                    gl7001_protocol.CHAR_PROGRAM, updated, f"SAVE zone {zone} schedule"
+                ):
+                    raise RuntimeError(REPAIR_HINT)
+                confirmed = await self._confirm_program_save(zone, updated)
+                self.programs[zone] = confirmed
+                self._publish_program(zone, confirmed)
+            return
         if not 1 <= zone <= ZONE_COUNT:
             raise ValueError("zone must be 1-4")
         try:
@@ -966,7 +1115,79 @@ class GalconMqttBridge:
             self.programs[zone] = confirmed
             self._publish_program(zone, confirmed)
 
+    def _apply_gl7001_program_changes(self, record, changes):
+        """Apply staged program edits to a GL7001 20-byte program record."""
+        decoded = gl7001_protocol.decode_program(record)
+        if decoded is None:
+            raise ValueError("could not decode current GL7001 program")
+        duration = decoded["duration_minutes"]
+        mode = decoded["mode"]
+        days_mask = decoded["days_mask"]
+        windows = list(decoded["windows"])
+        start_in_days = decoded["start_in_days"]
+        interval_days = decoded["interval_days"]
+        interval_hours = decoded["interval_hours"]
+        start_hour = decoded["start_hour"]
+        start_minute = decoded["start_minute"]
+
+        if "duration" in changes:
+            duration = int(changes["duration"])
+            if not 0 <= duration <= 600:
+                raise ValueError("program duration must be 0-600")
+        if "weekdays" in changes:
+            weekdays = changes["weekdays"]
+            if not isinstance(weekdays, dict):
+                raise TypeError("weekdays must be a JSON object")
+            days_mask = 0
+            for day, enabled in weekdays.items():
+                if day not in WEEKDAY_SLUGS:
+                    raise ValueError(f"unknown weekday: {day}")
+                if not isinstance(enabled, bool):
+                    raise TypeError("weekday values must be true or false")
+                if enabled:
+                    days_mask |= 1 << WEEKDAY_SLUGS.index(day)
+            mode = "weekly"
+        if "windows" in changes:
+            window_changes = changes["windows"]
+            if not isinstance(window_changes, list):
+                raise ValueError("windows must be a JSON array")
+            for wc in window_changes:
+                if not isinstance(wc, dict):
+                    raise TypeError("each windows item must be a JSON object")
+                try:
+                    w = int(wc.get("window", 1)) - 1
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("window must be 1-4") from exc
+                if not 0 <= w <= 3:
+                    raise ValueError("window must be 1-4")
+                enabled = wc.get("enabled", True)
+                if not isinstance(enabled, bool):
+                    raise TypeError("window enabled must be true or false")
+                windows[w] = None
+                if enabled:
+                    windows[w] = {
+                        "hour": int(wc.get("hour", 0)),
+                        "minute": int(wc.get("minute", 0)),
+                    }
+        if "mode" in changes:
+            mode = str(changes["mode"]).lower()
+            if mode not in ("weekly", "cyclic"):
+                raise ValueError("mode must be weekly or cyclic")
+        if mode == "cyclic":
+            return gl7001_protocol.build_cyclic_program(
+                duration,
+                start_in_days,
+                interval_days=interval_days or None,
+                interval_hours=interval_hours or None,
+                start_hour=start_hour,
+                start_minute=start_minute,
+            )
+        return gl7001_protocol.build_weekly_program(duration, days_mask, windows)
+
     def _set_pending_seasonal_percent(self, value):
+        if self.model == MODEL_GL7001:
+            self.log("GL7001 does not support seasonal adjustment (always 100%, read-only); ignored.")
+            return
         value = int(value)
         if not 0 <= value <= 250 or value % 10:
             raise ValueError("seasonal adjustment must be 0-250 in 10% increments")
@@ -977,6 +1198,9 @@ class GalconMqttBridge:
         self.log(f"Seasonal adjustment pending: {value}%")
 
     def _set_pending_seasonal_disabled(self, value):
+        if self.model == MODEL_GL7001:
+            self.log("GL7001 does not support seasonal adjustment (always 100%, read-only); ignored.")
+            return
         normalized = str(value).strip().upper()
         if normalized in ("OFF", "FALSE", "0"):
             self._set_pending_seasonal_percent(SEASONAL_DISABLED_PERCENT)
@@ -988,7 +1212,10 @@ class GalconMqttBridge:
 
     def _set_pending_rainoff(self, value):
         value = int(value)
-        if not 0 <= value <= 255:
+        if self.model == MODEL_GL7001:
+            if not 0 <= value <= 0xFE:
+                raise ValueError("rain-off days must be 0..254 for GL7001")
+        elif not 0 <= value <= 255:
             raise ValueError("rain-off days must be 0-255")
         self.pending_rainoff_days = value if value != self.rainoff_days else None
         self._publish("device/rainoff", value)
@@ -1002,6 +1229,13 @@ class GalconMqttBridge:
         self._publish("device/program/pending", "ON" if self._has_pending_device_settings() else "OFF")
 
     def _publish_device_setting_states(self):
+        if self.model == MODEL_GL7001:
+            # Seasonal adjustment is always 100%, read-only for GL7001.
+            self._publish("device/seasonal", gl7001_protocol.SEASONAL_ALWAYS_PERCENT)
+            self._publish("device/seasonal/enabled", "OFF")
+            self._publish("device/rainoff", self.rainoff_days)
+            self._publish_pending_device_flag()
+            return
         seasonal = self.pending_seasonal_percent if self.pending_seasonal_percent is not None else self.seasonal_percent
         rainoff = self.pending_rainoff_days if self.pending_rainoff_days is not None else self.rainoff_days
         self._publish("device/seasonal", seasonal)
@@ -1017,6 +1251,24 @@ class GalconMqttBridge:
         self.log(f"Pending device settings {'discarded' if had_changes else 'already clear'}")
 
     async def _commit_pending_device_settings(self):
+        if self.model == MODEL_GL7001:
+            # GL7001: seasonal is read-only; only rain off can be committed.
+            if self.pending_rainoff_days is None:
+                self.log("GL7001 device settings have no pending changes")
+                return
+            days = self.pending_rainoff_days
+            async with self.command_lock:
+                if days == 0:
+                    payload = gl7001_protocol.build_rainoff_cancel()
+                else:
+                    payload = gl7001_protocol.build_rainoff_set(days)
+                await self._write_ble_command(gl7001_protocol.CHAR_CONTROL, payload, f"RAIN OFF {days} days")
+            self.rainoff_days = days
+            self.pending_rainoff_days = None
+            self._publish_device_setting_states()
+            self.log("Pending device settings committed")
+            return
+
         seasonal_changed = self.pending_seasonal_percent is not None
         seasonal = self.pending_seasonal_percent if self.pending_seasonal_percent is not None else self.seasonal_percent
 
@@ -1041,8 +1293,7 @@ class GalconMqttBridge:
         self.log("Pending device settings committed")
 
     def _set_pending_window_value(self, zone, window, field, value):
-        if not 1 <= zone <= ZONE_COUNT:
-            raise ValueError("zone must be 1-4")
+        self._check_zone(zone)
         if not 1 <= window <= 4:
             raise ValueError("window must be 1-4")
         self._capture_pending_program_baseline(zone)
@@ -1068,8 +1319,7 @@ class GalconMqttBridge:
         self.log(f"Zone {zone} window {window} {field} pending: {published_value}")
 
     def _set_pending_duration(self, zone, value):
-        if not 1 <= zone <= ZONE_COUNT:
-            raise ValueError("zone must be 1-4")
+        self._check_zone(zone)
         value = int(value)
         if not 0 <= value <= 600:
             raise ValueError("program duration must be 0-600")
@@ -1081,8 +1331,7 @@ class GalconMqttBridge:
         self.log(f"Zone {zone} duration pending: {value} minutes")
 
     def _set_pending_day(self, zone, day, value):
-        if not 1 <= zone <= ZONE_COUNT:
-            raise ValueError("zone must be 1-4")
+        self._check_zone(zone)
         day = day.lower()
         if day not in WEEKDAY_SLUGS:
             raise ValueError(f"unknown weekday: {day}")
@@ -1101,28 +1350,55 @@ class GalconMqttBridge:
         record = self.pending_program_baselines.get(zone)
         if record is None:
             return
-        if self.pending_duration_changes.get(zone) == record[1] * 60 + record[2]:
-            self.pending_duration_changes.pop(zone, None)
-        days = self.pending_day_changes.get(zone, {})
-        for bit, day in enumerate(WEEKDAY_SLUGS):
-            if day in days and days[day] == bool(record[4] & (1 << bit)):
-                days.pop(day)
-        if not days:
-            self.pending_day_changes.pop(zone, None)
-        windows = self.pending_window_changes.get(zone, {})
-        for window, position in enumerate((5, 7, 9, 11), 1):
-            enabled = record[position] != 0xFF
-            actual = {
-                "enabled": enabled,
-                "hour": record[position] if enabled else 0,
-                "minute": record[position + 1] if enabled else 0,
-            }
-            for field, value in actual.items():
-                key = (window, field)
-                if key in windows and windows[key] == value:
-                    windows.pop(key)
-        if not windows:
-            self.pending_window_changes.pop(zone, None)
+        if self.model == MODEL_GL7001:
+            decoded = gl7001_protocol.decode_program(record)
+            if decoded is None:
+                return
+            if self.pending_duration_changes.get(zone) == decoded["duration_minutes"]:
+                self.pending_duration_changes.pop(zone, None)
+            days = self.pending_day_changes.get(zone, {})
+            for bit, day in enumerate(WEEKDAY_SLUGS):
+                if day in days and days[day] == bool(decoded["days_mask"] & (1 << bit)):
+                    days.pop(day)
+            if not days:
+                self.pending_day_changes.pop(zone, None)
+            windows = self.pending_window_changes.get(zone, {})
+            for window, w in enumerate(decoded["windows"], 1):
+                enabled = w is not None
+                actual = {
+                    "enabled": enabled,
+                    "hour": w["hour"] if enabled else 0,
+                    "minute": w["minute"] if enabled else 0,
+                }
+                for field, value in actual.items():
+                    key = (window, field)
+                    if key in windows and windows[key] == value:
+                        windows.pop(key)
+            if not windows:
+                self.pending_window_changes.pop(zone, None)
+        else:
+            if self.pending_duration_changes.get(zone) == record[1] * 60 + record[2]:
+                self.pending_duration_changes.pop(zone, None)
+            days = self.pending_day_changes.get(zone, {})
+            for bit, day in enumerate(WEEKDAY_SLUGS):
+                if day in days and days[day] == bool(record[4] & (1 << bit)):
+                    days.pop(day)
+            if not days:
+                self.pending_day_changes.pop(zone, None)
+            windows = self.pending_window_changes.get(zone, {})
+            for window, position in enumerate((5, 7, 9, 11), 1):
+                enabled = record[position] != 0xFF
+                actual = {
+                    "enabled": enabled,
+                    "hour": record[position] if enabled else 0,
+                    "minute": record[position + 1] if enabled else 0,
+                }
+                for field, value in actual.items():
+                    key = (window, field)
+                    if key in windows and windows[key] == value:
+                        windows.pop(key)
+            if not windows:
+                self.pending_window_changes.pop(zone, None)
         if not self._has_pending_program_changes(zone):
             self.pending_program_baselines.pop(zone, None)
 
@@ -1133,6 +1409,13 @@ class GalconMqttBridge:
             or bool(self.pending_window_changes.get(zone))
         )
 
+    def _check_zone(self, zone):
+        if self.model == MODEL_GL7001:
+            if zone != 1:
+                raise ValueError("GL7001 is single-zone; only zone 1 exists.")
+        elif not 1 <= zone <= ZONE_COUNT:
+            raise ValueError("zone must be 1-4")
+
     def _publish_pending_program_flag(self, zone):
         self._publish(f"zone/{zone}/program/pending", "ON" if self._has_pending_program_changes(zone) else "OFF")
 
@@ -1141,8 +1424,7 @@ class GalconMqttBridge:
             self.pending_program_baselines[zone] = self.programs.get(zone)
 
     def _discard_pending_program(self, zone):
-        if not 1 <= zone <= ZONE_COUNT:
-            raise ValueError("zone must be 1-4")
+        self._check_zone(zone)
         had_changes = self._has_pending_program_changes(zone)
         baseline = self.pending_program_baselines.pop(zone, None)
         self.pending_day_changes.pop(zone, None)
@@ -1187,12 +1469,46 @@ class GalconMqttBridge:
     async def _confirm_program_save(self, zone, requested):
         for _attempt in range(10):
             await asyncio.sleep(0.6)
-            confirmed = await read_schedule(self.client, zone, display=False)
-            if confirmed and confirmed[:15] == requested[:15]:
+            confirmed = await read_schedule(self.client, zone, display=False, model=self.model)
+            if confirmed is None:
+                continue
+            if self.model == MODEL_GL7001:
+                # GL7001 stores the full 20-byte record verbatim — verify all
+                # 20 bytes match (not just the first 15 like GL6100).
+                if confirmed == requested:
+                    return confirmed
+            elif confirmed[:15] == requested[:15]:
                 return confirmed
         raise RuntimeError(f"Zone {zone} schedule was not accepted by the controller")
 
     def _publish_program(self, zone, record):
+        if self.model == MODEL_GL7001:
+            decoded = gl7001_protocol.decode_program(record)
+            if decoded is None:
+                return
+            payload = {
+                "zone": zone,
+                "record": record.hex(),
+                "duration_minutes": decoded["duration_minutes"],
+                "mode": decoded["mode"],
+                "days_mask": decoded["days_mask"],
+                "windows": decoded["windows"],
+            }
+            if decoded["mode"] == "cyclic":
+                payload["start_in_days"] = decoded["start_in_days"]
+                payload["interval_days"] = decoded["interval_days"]
+                payload["interval_hours"] = decoded["interval_hours"]
+                payload["start_hour"] = decoded["start_hour"]
+                payload["start_minute"] = decoded["start_minute"]
+            next_run = self._next_program_run(record)
+            payload["mode"] = payload["mode"] if next_run else "off"
+            self._publish(f"zone/{zone}/program/details", json.dumps(payload))
+            self._publish(f"zone/{zone}/program", payload["mode"])
+            self._publish(f"zone/{zone}/program/duration", payload["duration_minutes"])
+            self._publish(f"zone/{zone}/program/next_run", next_run.isoformat() if next_run else "off")
+            self._publish_pending_program_states(zone, record)
+            return
+
         days = record[4]
         payload = {
             "zone": zone,
@@ -1223,6 +1539,31 @@ class GalconMqttBridge:
         self._publish_pending_program_states(zone, record)
 
     def _publish_pending_program_states(self, zone, record):
+        if self.model == MODEL_GL7001:
+            decoded = gl7001_protocol.decode_program(record)
+            day_changes = self.pending_day_changes.get(zone, {})
+            days_mask = decoded["days_mask"]
+            for bit, day in enumerate(WEEKDAY_SLUGS):
+                enabled = day_changes.get(day, bool(days_mask & (1 << bit)))
+                self._publish(f"zone/{zone}/program/pending/day/{day}", "ON" if enabled else "OFF")
+            duration = self.pending_duration_changes.get(zone, decoded["duration_minutes"])
+            self._publish(f"zone/{zone}/program/pending/duration", duration)
+            changes = self.pending_window_changes.get(zone, {})
+            for window, w in enumerate(decoded["windows"], 1):
+                enabled = w is not None
+                actual = {
+                    "enabled": enabled,
+                    "hour": w["hour"] if enabled else 0,
+                    "minute": w["minute"] if enabled else 0,
+                }
+                for field in ("enabled", "hour", "minute"):
+                    value = changes.get((window, field), actual[field])
+                    if field == "enabled":
+                        value = "ON" if value else "OFF"
+                    self._publish(f"zone/{zone}/program/pending/window/{window}/{field}", value)
+            self._publish_pending_program_flag(zone)
+            return
+
         day_changes = self.pending_day_changes.get(zone, {})
         days_mask = record[4] & 0x7F
         for bit, day in enumerate(WEEKDAY_SLUGS):
@@ -1255,6 +1596,8 @@ class GalconMqttBridge:
         self._publish_pending_program_flag(zone)
 
     def _next_program_run(self, record):
+        if self.model == MODEL_GL7001:
+            return self._next_program_run_gl7001(record)
         now = datetime.now().astimezone().replace(second=0, microsecond=0)
         if record[4] & 0x80:
             hour, minute = record[5], record[6]
@@ -1281,15 +1624,57 @@ class GalconMqttBridge:
                     candidates.append(candidate)
         return min(candidates) if candidates else None
 
+    def _next_program_run_gl7001(self, record):
+        decoded = gl7001_protocol.decode_program(record)
+        if decoded is None:
+            return None
+        now = datetime.now().astimezone().replace(second=0, microsecond=0)
+        if decoded["mode"] == "cyclic":
+            hour, minute = decoded["start_hour"], decoded["start_minute"]
+            if hour > 23 or minute > 59:
+                return None
+            start_time = now.replace(hour=hour, minute=minute)
+            offset = max(0, decoded["start_in_days"])
+            cadence = decoded["interval_days"] or decoded["interval_hours"] or 1
+            candidate = start_time + timedelta(days=offset)
+            while candidate <= now:
+                candidate += timedelta(days=cadence)
+            return candidate
+
+        candidates = []
+        for window in decoded["windows"]:
+            if window is None:
+                continue
+            hour, minute = window["hour"], window["minute"]
+            if hour > 23 or minute > 59:
+                continue
+            start_time = now.replace(hour=hour, minute=minute)
+            for day_offset in range(8):
+                candidate = start_time + timedelta(days=day_offset)
+                sunday_first = (candidate.weekday() + 1) % 7
+                if decoded["days_mask"] & (1 << sunday_first) and candidate > now:
+                    candidates.append(candidate)
+        return min(candidates) if candidates else None
+
     def _publish_discovery(self):
-        device = {
-            "identifiers": [self.prefix],
-            "name": "Galcon GL6100",
-            "manufacturer": "Galcon",
-            "model": "GL6100",
-            "sw_version": APP_VERSION,
-            "configuration_url": f"https://github.com/{GITHUB_REPO}",
-        }
+        if self.model == MODEL_GL7001:
+            device = {
+                "identifiers": [self.prefix],
+                "name": "Galcon GL7001",
+                "manufacturer": "Galcon",
+                "model": "GL7001",
+                "sw_version": APP_VERSION,
+                "configuration_url": f"https://github.com/{GITHUB_REPO}",
+            }
+        else:
+            device = {
+                "identifiers": [self.prefix],
+                "name": "Galcon GL6100",
+                "manufacturer": "Galcon",
+                "model": "GL6100",
+                "sw_version": APP_VERSION,
+                "configuration_url": f"https://github.com/{GITHUB_REPO}",
+            }
         self._discovery(
             "binary_sensor",
             "connection",
@@ -1302,21 +1687,22 @@ class GalconMqttBridge:
         self._discovery("sensor", "status", "Status", "status", "status", {}, device)
         self._discovery("sensor", "active_zones", "Active zones", "active_zones", None, {"icon": "mdi:valve"}, device)
         self._discovery("sensor", "last_update", "Last update", "last_update", "last_update", {}, device)
-        self._discovery(
-            "sensor",
-            "battery_raw",
-            "Battery raw level",
-            "battery/raw",
-            None,
-            {
-                "icon": "mdi:battery",
-                "unit_of_measurement": "counts",
-                "state_class": "measurement",
-                "entity_category": "diagnostic",
-                "json_attributes_topic": self.topic("battery/details"),
-            },
-            device,
-        )
+        if self.model == MODEL_GL6100:
+            self._discovery(
+                "sensor",
+                "battery_raw",
+                "Battery raw level",
+                "battery/raw",
+                None,
+                {
+                    "icon": "mdi:battery",
+                    "unit_of_measurement": "counts",
+                    "state_class": "measurement",
+                    "entity_category": "diagnostic",
+                    "json_attributes_topic": self.topic("battery/details"),
+                },
+                device,
+            )
         self._discovery(
             "binary_sensor",
             "battery_low",
@@ -1326,72 +1712,84 @@ class GalconMqttBridge:
             {"device_class": "battery", "payload_on": "ON", "payload_off": "OFF", "entity_category": "diagnostic"},
             device,
         )
-        self._discovery(
-            "sensor",
-            "battery_input_voltage",
-            "Controller input class",
-            "battery/input_voltage",
-            None,
-            {"device_class": "voltage", "unit_of_measurement": "V", "entity_category": "diagnostic"},
-            device,
-        )
-        self._discovery(
-            "sensor",
-            "valve_count",
-            "Valve count",
-            "device/valve_count",
-            None,
-            {"icon": "mdi:valve", "entity_category": "diagnostic"},
-            device,
-        )
-        self._discovery(
-            "sensor",
-            "supply_type",
-            "Controller supply type",
-            "device/supply_type",
-            None,
-            {"icon": "mdi:current-dc", "entity_category": "diagnostic"},
-            device,
-        )
-        self._discovery(
-            "sensor",
-            "firmware_version",
-            "Status byte 14",
-            "device/firmware_version",
-            None,
-            {"icon": "mdi:chip", "entity_category": "diagnostic", "enabled_by_default": False},
-            device,
-        )
-        self._discovery(
-            "sensor",
-            "signal_strength",
-            "Controller signal strength",
-            "device/signal_strength",
-            None,
-            {
-                "device_class": "signal_strength",
-                "unit_of_measurement": "dBm",
-                "state_class": "measurement",
-                "entity_category": "diagnostic",
-            },
-            device,
-        )
-        for object_id, name, icon, device_class in (
-            ("sensor_wet", "Sensor wet", "mdi:water", "moisture"),
-            ("master_open", "Master valve open", "mdi:valve-open", None),
-            ("fertilizer", "Fertilizer active", "mdi:sprout", None),
-            ("ac_present", "AC status flag", "mdi:power-plug", None),
-        ):
-            fields = {
-                "icon": icon,
-                "entity_category": "diagnostic",
-                "enabled_by_default": False,
-                "payload_on": "ON",
-                "payload_off": "OFF",
-            }
-            if device_class is not None:
-                fields["device_class"] = device_class
-            self._discovery("binary_sensor", object_id, name, f"device/{object_id}", None, fields, device)
+        if self.model == MODEL_GL6100:
+            self._discovery(
+                "sensor",
+                "battery_input_voltage",
+                "Controller input class",
+                "battery/input_voltage",
+                None,
+                {"device_class": "voltage", "unit_of_measurement": "V", "entity_category": "diagnostic"},
+                device,
+            )
+            self._discovery(
+                "sensor",
+                "valve_count",
+                "Valve count",
+                "device/valve_count",
+                None,
+                {"icon": "mdi:valve", "entity_category": "diagnostic"},
+                device,
+            )
+            self._discovery(
+                "sensor",
+                "supply_type",
+                "Controller supply type",
+                "device/supply_type",
+                None,
+                {"icon": "mdi:current-dc", "entity_category": "diagnostic"},
+                device,
+            )
+            self._discovery(
+                "sensor",
+                "firmware_version",
+                "Status byte 14",
+                "device/firmware_version",
+                None,
+                {"icon": "mdi:chip", "entity_category": "diagnostic", "enabled_by_default": False},
+                device,
+            )
+            self._discovery(
+                "sensor",
+                "signal_strength",
+                "Controller signal strength",
+                "device/signal_strength",
+                None,
+                {
+                    "device_class": "signal_strength",
+                    "unit_of_measurement": "dBm",
+                    "state_class": "measurement",
+                    "entity_category": "diagnostic",
+                },
+                device,
+            )
+            for object_id, name, icon, device_class in (
+                ("sensor_wet", "Sensor wet", "mdi:water", "moisture"),
+                ("master_open", "Master valve open", "mdi:valve-open", None),
+                ("fertilizer", "Fertilizer active", "mdi:sprout", None),
+                ("ac_present", "AC status flag", "mdi:power-plug", None),
+            ):
+                fields = {
+                    "icon": icon,
+                    "entity_category": "diagnostic",
+                    "enabled_by_default": False,
+                    "payload_on": "ON",
+                    "payload_off": "OFF",
+                }
+                if device_class is not None:
+                    fields["device_class"] = device_class
+                self._discovery("binary_sensor", object_id, name, f"device/{object_id}", None, fields, device)
+        else:
+            # GL7001 exposes valve count (1) as read-only.
+            self._discovery(
+                "sensor",
+                "valve_count",
+                "Valve count",
+                "device/valve_count",
+                None,
+                {"icon": "mdi:valve", "entity_category": "diagnostic"},
+                device,
+            )
         self._discovery(
             "button",
             "refresh",
@@ -1402,8 +1800,19 @@ class GalconMqttBridge:
             device,
             payload_press="refresh",
         )
-        for zone in range(1, ZONE_COUNT + 1):
-            zd = {**device, "identifiers": [f"{self.prefix}_zone_{zone}"], "name": f"Galcon GL6100 Zone {zone}"}
+        for zone in range(1, self.zone_count + 1):
+            if self.model == MODEL_GL7001:
+                zd = {
+                    **device,
+                    "identifiers": [f"{self.prefix}_zone_1"],
+                    "name": "Galcon GL7001 Zone 1",
+                }
+            else:
+                zd = {
+                    **device,
+                    "identifiers": [f"{self.prefix}_zone_{zone}"],
+                    "name": f"Galcon GL6100 Zone {zone}",
+                }
             self._discovery(
                 "switch",
                 f"zone_{zone}",
@@ -1534,34 +1943,57 @@ class GalconMqttBridge:
                         zd,
                     )
                     self._publish(f"{pending}/{field}", "")
-        self._discovery(
-            "number",
-            "seasonal",
-            "Seasonal adjustment",
-            "device/seasonal",
-            "device/seasonal/set",
-            {"min": 0, "max": 250, "step": 10, "unit_of_measurement": "%"},
-            device,
-        )
-        self._discovery(
-            "switch",
-            "seasonal_enabled",
-            "Seasonal adjustment enabled",
-            "device/seasonal/enabled",
-            "device/seasonal/enabled/set",
-            {"icon": "mdi:percent"},
-            device,
-            payload_on="ON",
-            payload_off="OFF",
-        )
-        self.mqtt.publish(f"homeassistant/binary_sensor/{self.prefix}/seasonal_enabled/config", "", qos=1, retain=True)
+        if self.model == MODEL_GL7001:
+            # Seasonal adjustment is always 100%, read-only for GL7001.
+            self._discovery(
+                "sensor",
+                "seasonal",
+                "Seasonal adjustment",
+                "device/seasonal",
+                None,
+                {"unit_of_measurement": "%", "entity_category": "diagnostic"},
+                device,
+            )
+            self._discovery(
+                "sensor",
+                "seasonal_enabled",
+                "Seasonal adjustment enabled",
+                "device/seasonal/enabled",
+                None,
+                {"payload_on": "ON", "payload_off": "OFF", "entity_category": "diagnostic"},
+                device,
+            )
+        else:
+            self._discovery(
+                "number",
+                "seasonal",
+                "Seasonal adjustment",
+                "device/seasonal",
+                "device/seasonal/set",
+                {"min": 0, "max": 250, "step": 10, "unit_of_measurement": "%"},
+                device,
+            )
+            self._discovery(
+                "switch",
+                "seasonal_enabled",
+                "Seasonal adjustment enabled",
+                "device/seasonal/enabled",
+                "device/seasonal/enabled/set",
+                {"icon": "mdi:percent"},
+                device,
+                payload_on="ON",
+                payload_off="OFF",
+            )
+            self.mqtt.publish(
+                f"homeassistant/binary_sensor/{self.prefix}/seasonal_enabled/config", "", qos=1, retain=True
+            )
         self._discovery(
             "number",
             "rainoff",
             "Rain off",
             "device/rainoff",
             "device/rainoff/set",
-            {"min": 0, "max": 255, "step": 1, "unit_of_measurement": "d"},
+            {"min": 0, "max": 255 if self.model == MODEL_GL6100 else 0xFE, "step": 1, "unit_of_measurement": "d"},
             device,
         )
         self._discovery(
@@ -1667,6 +2099,13 @@ def main():
     parser.add_argument("--http-host")
     parser.add_argument("--http-port", type=int, help="Optional local HTTP API port; 0 disables it")
     parser.add_argument("--prefix")
+    parser.add_argument(
+        "--model",
+        choices=MODELS,
+        default=MODEL_GL6100,
+        help="Controller model (gl6100 default, gl7001 for the single-zone GL7001A). "
+        "Chosen once; no runtime model switching.",
+    )
     parser.add_argument("--mac")
     parser.add_argument(
         "--ble-backend",
@@ -1728,6 +2167,7 @@ def main():
         "http_host",
         "http_port",
         "prefix",
+        "model",
         "mac",
         "ble_backend",
         "esphome_host",
@@ -1752,7 +2192,10 @@ def main():
     args.mqtt_timeout = args.mqtt_timeout if args.mqtt_timeout is not None else 30.0
     args.http_host = args.http_host or "127.0.0.1"
     args.http_port = args.http_port if args.http_port is not None else 0
-    args.prefix = args.prefix or DEFAULT_PREFIX
+    default_prefix = DEFAULT_PREFIX
+    if getattr(args, "model", MODEL_GL6100) == MODEL_GL7001:
+        default_prefix = "galcon_gl7001"
+    args.prefix = args.prefix or default_prefix
     configure_ble_args(parser, args)
     args.scan_time = args.scan_time if args.scan_time is not None else 60.0
     args.poll_interval = args.poll_interval if args.poll_interval is not None else DEFAULT_POLL_INTERVAL

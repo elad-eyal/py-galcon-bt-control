@@ -368,7 +368,7 @@ The release workflow builds both architectures when a `v*` tag is pushed.
 
 ## Development Notes
 
-See [BLUETOOTH_PROTOCOL.md](BLUETOOTH_PROTOCOL.md) for GATT characteristics,
+See [GL6100_BLUETOOTH_PROTOCOL.md](GL6100_BLUETOOTH_PROTOCOL.md) for GATT characteristics,
 byte and bit layouts, operation sequences, captured frames, and known unknowns.
 Scripts under `research/` were used for protocol investigation and are not
 required for normal operation. Some send undocumented frames; read their

@@ -24,6 +24,8 @@ from control_galcon import (
     CHAR_STATUS,
     CHAR_VALVE,
     GITHUB_REPO,
+    MODEL_GL6100,
+    MODEL_GL7001,
     NAME_HINT,
     REPAIR_HINT,
     SEASONAL_DISABLED_PERCENT,
@@ -33,9 +35,11 @@ from control_galcon import (
     build_open_payload,
     build_rainoff_payload,
     build_seasonal_payload,
+    gl7001_protocol,
     hexdump,
     load_saved_mac,
     load_saved_pin,
+    protocol_for,
     pin_to_bytes,
     read_schedule,
     save_mac,
@@ -64,14 +68,14 @@ def _version_tuple(text):
     return tuple(parts)
 
 
-async def find_device_for_gui(scan_time, log, mac=None):
+async def find_device_for_gui(scan_time, log, mac=None, name_hint=NAME_HINT):
     log(f"[{ts()}] Scanning up to {scan_time:.0f}s for the valve...")
     found = asyncio.Event()
     holder = {}
 
     def cb(device, adv):
         name = device.name or adv.local_name or ""
-        if (mac and device.address.upper() == mac.upper()) or NAME_HINT in name.lower():
+        if (mac and device.address.upper() == mac.upper()) or name_hint in name.lower():
             holder["dev"] = device
             holder["rssi"] = adv.rssi
             found.set()
@@ -113,7 +117,7 @@ class FreshStatusCache:
 
 
 class GalconSession:
-    def __init__(self, ui_queue):
+    def __init__(self, ui_queue, model: str = MODEL_GL6100):
         self.ui_queue = ui_queue
         self.loop = asyncio.new_event_loop()
         self.thread = threading.Thread(target=self._run_loop, daemon=True)
@@ -122,6 +126,8 @@ class GalconSession:
         self.status_cache = None
         self.connected = False
         self.debug = False
+        self.model = model
+        self.proto = protocol_for(model)
         # Cached from a prior successful scan in this process. Reconnecting
         # to the same device object is near-instant (measured ~50ms) versus
         # a fresh scan, so this is retried first on the next Connect click.
@@ -160,11 +166,12 @@ class GalconSession:
         if device is not None:
             self.log(f"[{ts()}] Reconnecting to previously found device...")
             try:
+                services = [self.proto.SERVICE_UUID] if self.proto.SERVICE_UUID else None
                 client = BleakClient(
                     device,
                     timeout=15.0,
                     disconnected_callback=on_disconnect,
-                    services=[SERVICE_UUID],
+                    services=services,
                     winrt=dict(use_cached_services=True),
                 )
                 await client.connect()
@@ -174,16 +181,17 @@ class GalconSession:
                 self.last_device = None
 
         if client is None:
-            device = await find_device_for_gui(scan_time, self.log, mac=mac)
+            device = await find_device_for_gui(scan_time, self.log, mac=mac, name_hint=self.proto.NAME_HINT)
             if device is None:
                 self.log("Valve not found. Press a button on the unit to wake it and try again.")
                 self.ui_queue.put(("busy", False))
                 return
+            services = [self.proto.SERVICE_UUID] if self.proto.SERVICE_UUID else None
             client = BleakClient(
                 device,
                 timeout=30.0,
                 disconnected_callback=on_disconnect,
-                services=[SERVICE_UUID],
+                services=services,
                 winrt=dict(use_cached_services=True),
             )
             await client.connect()
@@ -191,19 +199,23 @@ class GalconSession:
 
         self.client = client
         self.status_cache = FreshStatusCache()
-        await self.client.start_notify(CHAR_STATUS, self._on_status_notify)
+        await self.client.start_notify(self.proto.CHAR_STATUS, self._on_status_notify)
+        notify_command = self.proto.CHAR_PROGRAM if self.model == MODEL_GL7001 else self.proto.CHAR_COMMAND
         try:
-            await self.client.start_notify(CHAR_COMMAND, self._on_command_notify)
+            await self.client.start_notify(notify_command, self._on_command_notify)
         except Exception as exc:  # noqa: BLE001
             self.log(f"[{ts()}] Command notify subscribe failed: {exc}")
 
         self.connected = True
         self.ui_queue.put(("connected", True))
         self.log(f"[{ts()}] Connected")
-        await wake_controller(self.client, debug=debug)
+        await wake_controller(self.client, debug=debug, model=self.model)
         await asyncio.sleep(0.5)
-        if send_pin and pin:
-            await write_char(self.client, CHAR_PIN, pin_to_bytes(pin), "pin", debug=debug)
+        if self.model == MODEL_GL7001:
+            if send_pin:
+                self.log("PIN write is not applicable to GL7001.")
+        elif send_pin and pin:
+            await write_char(self.client, self.proto.CHAR_PIN, pin_to_bytes(pin), "pin", debug=debug)
             await asyncio.sleep(0.5)
         await self.refresh_all()
         self.ui_queue.put(("busy", False))
@@ -243,12 +255,13 @@ class GalconSession:
         client = self._require_client()
         self.ui_queue.put(("busy", True))
         try:
-            await client.write_gatt_char(CHAR_POLL, STATUS_POLL, response=True)
+            poll_frame = gl7001_protocol.SESSION_REFRESH if self.model == MODEL_GL7001 else STATUS_POLL
+            await client.write_gatt_char(self.proto.CHAR_POLL, poll_frame, response=True)
             value = None
             if self.status_cache is not None:
                 value = await self.status_cache.wait_fresh(timeout=1.0)
             if value is None:
-                value = bytes(await client.read_gatt_char(CHAR_STATUS))
+                value = bytes(await client.read_gatt_char(self.proto.CHAR_STATUS))
             self.ui_queue.put(("status", value))
         finally:
             self.ui_queue.put(("busy", False))
@@ -257,8 +270,16 @@ class GalconSession:
         client = self._require_client()
         self.ui_queue.put(("busy", True))
         try:
-            payload = build_open_payload(zone, minutes)
-            ok = await write_char(client, CHAR_VALVE, payload, f"OPEN zone {zone} for {minutes} min", debug=self.debug)
+            if self.model == MODEL_GL7001:
+                if zone != 1:
+                    self.log("GL7001 is single-zone; only zone 1 exists.")
+                    return
+                payload = gl7001_protocol.build_open_timed_minutes(minutes)
+            else:
+                payload = build_open_payload(zone, minutes)
+            ok = await write_char(
+                client, self.proto.CHAR_VALVE, payload, f"OPEN zone {zone} for {minutes} min", debug=self.debug
+            )
             if not ok:
                 self.log(REPAIR_HINT)
                 return
@@ -272,22 +293,33 @@ class GalconSession:
         client = self._require_client()
         self.ui_queue.put(("busy", True))
         try:
-            ok = await write_char(client, CHAR_VALVE, build_close_payload(zone), f"CLOSE zone {zone}", debug=self.debug)
+            if self.model == MODEL_GL7001:
+                payload = gl7001_protocol.build_close()
+            else:
+                payload = build_close_payload(zone)
+            ok = await write_char(client, self.proto.CHAR_VALVE, payload, f"CLOSE zone {zone}", debug=self.debug)
             if not ok:
                 self.log(REPAIR_HINT)
                 return
+            poll_frame = gl7001_protocol.SESSION_REFRESH if self.model == MODEL_GL7001 else STATUS_POLL
+            status_char = self.proto.CHAR_STATUS
             value = None
             for attempt in range(10):
                 await asyncio.sleep(0.5 if attempt else 1.0)
-                await client.write_gatt_char(CHAR_POLL, STATUS_POLL, response=True)
+                await client.write_gatt_char(self.proto.CHAR_POLL, poll_frame, response=True)
                 if self.status_cache is not None:
                     value = await self.status_cache.wait_fresh(timeout=1.0)
                     if value is None:
                         continue
                 else:
-                    value = bytes(await client.read_gatt_char(CHAR_STATUS))
-                if not value or value[0] == 0xFF or (value[0] & 0x0F) + 1 != zone:
-                    break
+                    value = bytes(await client.read_gatt_char(status_char))
+                if self.model == MODEL_GL7001:
+                    decoded = gl7001_protocol.decode_status(value) if value else None
+                    if decoded is None or not decoded["is_open"]:
+                        break
+                else:
+                    if not value or value[0] == 0xFF or (value[0] & 0x0F) + 1 != zone:
+                        break
             if value is not None:
                 self.ui_queue.put(("status", value))
             self.log(f"[{ts()}] Closed zone {zone}")
@@ -298,9 +330,10 @@ class GalconSession:
         client = self._require_client()
         self.ui_queue.put(("busy", True))
         try:
+            zones = [1] if self.model == MODEL_GL7001 else range(1, 5)
             records = {}
-            for zone in range(1, 5):
-                records[zone] = await read_schedule(client, zone, debug=self.debug, display=False)
+            for zone in zones:
+                records[zone] = await read_schedule(client, zone, debug=self.debug, display=False, model=self.model)
             self.ui_queue.put(("programs", records))
             self.log(f"[{ts()}] Program windows refreshed")
         finally:
@@ -310,7 +343,7 @@ class GalconSession:
         client = self._require_client()
         self.ui_queue.put(("busy", True))
         try:
-            ok = await write_schedule(client, zone, record, debug=self.debug)
+            ok = await write_schedule(client, zone, record, debug=self.debug, model=self.model)
             if not ok:
                 self.log(REPAIR_HINT)
                 return
@@ -319,7 +352,7 @@ class GalconSession:
             confirmed = None
             for _attempt in range(10):
                 await asyncio.sleep(0.6)
-                confirmed = await read_schedule(client, zone, debug=self.debug, display=False)
+                confirmed = await read_schedule(client, zone, debug=self.debug, display=False, model=self.model)
                 if confirmed and confirmed[:15] == record[:15]:
                     self.ui_queue.put(("programs_patch", {zone: confirmed}))
                     self.log(f"[{ts()}] Saved zone {zone} program")
@@ -344,13 +377,16 @@ class GalconSession:
             await self.save_program(zone, records[zone])
 
     async def set_seasonal(self, percent, enabled=True):
+        if self.model == MODEL_GL7001:
+            self.log("GL7001 does not support seasonal adjustment (always 100%, read-only).")
+            return
         client = self._require_client()
         self.ui_queue.put(("busy", True))
         try:
             effective = percent if enabled else SEASONAL_DISABLED_PERCENT
             await write_char(
                 client,
-                CHAR_VALVE,
+                self.proto.CHAR_VALVE,
                 build_seasonal_payload(effective),
                 f"SEASONAL ADJUSTMENT {effective}%",
                 debug=self.debug,
@@ -364,7 +400,15 @@ class GalconSession:
         client = self._require_client()
         self.ui_queue.put(("busy", True))
         try:
-            await write_char(client, CHAR_VALVE, build_rainoff_payload(days), f"RAIN OFF {days} days", debug=self.debug)
+            if self.model == MODEL_GL7001:
+                if not 0 <= days <= 0xFE:
+                    raise ValueError("rain-off days must be 0..254 for GL7001")
+                payload = (
+                    gl7001_protocol.build_rainoff_cancel() if days == 0 else gl7001_protocol.build_rainoff_set(days)
+                )
+            else:
+                payload = build_rainoff_payload(days)
+            await write_char(client, self.proto.CHAR_VALVE, payload, f"RAIN OFF {days} days", debug=self.debug)
             self.log(f"[{ts()}] Rain off set to {days} days")
         finally:
             self.ui_queue.put(("busy", False))
@@ -373,7 +417,9 @@ class GalconSession:
 class MqttBridgeSession:
     """Present the MQTT bridge through the same operations as direct BLE."""
 
-    def __init__(self, ui_queue, host, port, prefix, username=None, password=None, tls=False):
+    def __init__(
+        self, ui_queue, host, port, prefix, username=None, password=None, tls=False, model: str = MODEL_GL6100
+    ):
         self.ui_queue = ui_queue
         self.host = host
         self.port = port
@@ -381,6 +427,7 @@ class MqttBridgeSession:
         self.username = username or None
         self.password = password or None
         self.tls = tls
+        self.model = model
         self.loop = asyncio.new_event_loop()
         self.thread = threading.Thread(target=self._run_loop, daemon=True)
         self.thread.start()
@@ -560,12 +607,21 @@ class MqttBridgeSession:
         await self._publish("refresh", "gui")
 
     async def open_zone(self, zone, minutes):
+        if self.model == MODEL_GL7001 and zone != 1:
+            self.ui_queue.put(("log", "GL7001 is single-zone; only zone 1 exists."))
+            return
         await self._publish(f"zone/{zone}/set", f"OPEN:{minutes}")
 
     async def close_zone(self, zone):
+        if self.model == MODEL_GL7001 and zone != 1:
+            self.ui_queue.put(("log", "GL7001 is single-zone; only zone 1 exists."))
+            return
         await self._publish(f"zone/{zone}/set", "CLOSE")
 
     async def set_seasonal(self, percent, enabled=True):
+        if self.model == MODEL_GL7001:
+            self.ui_queue.put(("log", "GL7001 does not support seasonal adjustment (always 100%, read-only)."))
+            return
         if enabled:
             await self._publish("device/seasonal/set", str(percent))
         else:
@@ -575,6 +631,9 @@ class MqttBridgeSession:
         await self._publish("device/rainoff/set", str(days))
 
     async def save_program(self, zone, record):
+        if self.model == MODEL_GL7001 and zone != 1:
+            self.ui_queue.put(("log", "GL7001 is single-zone; only zone 1 exists."))
+            return
         payload = {"record": bytes(record).hex()}
         await self._publish(f"zone/{zone}/program/set", json.dumps(payload))
 
@@ -593,7 +652,8 @@ class GalconGui(tk.Tk):
         self.ui_queue = queue.Queue()
         self.mqtt_config = load_mqtt_config()
         self.connection_mode = tk.StringVar(value="mqtt" if self.mqtt_config.get("mqtt_host") else "ble")
-        self.session = GalconSession(self.ui_queue)
+        self.model = tk.StringVar(value=MODEL_GL6100)
+        self.session = GalconSession(self.ui_queue, model=self.model.get())
         self.program_records = {}
         self.active_zone = None
         self.active_zones = set()
@@ -704,10 +764,16 @@ class GalconGui(tk.Tk):
         ttk.Checkbutton(top, text="send PIN", variable=self.send_pin_var).grid(row=0, column=6, padx=6)
         self.debug_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(top, text="debug", variable=self.debug_var).grid(row=0, column=7, sticky="w", padx=6)
+        ttk.Label(top, text="Model").grid(row=0, column=8, sticky="e")
+        self.model_var = ttk.Combobox(
+            top, width=8, state="readonly", values=(MODEL_GL6100, MODEL_GL7001), textvariable=self.model
+        )
+        self.model_var.grid(row=0, column=9, padx=6)
+        self.model_var.bind("<<ComboboxSelected>>", lambda _e: self._apply_model_ui())
         self.connect_button = ttk.Button(top, text="Connect", style="Accent.TButton", command=self._connect)
-        self.connect_button.grid(row=0, column=8, padx=6)
+        self.connect_button.grid(row=0, column=10, padx=6)
         self.disconnect_button = ttk.Button(top, text="Disconnect", command=self._disconnect, state="disabled")
-        self.disconnect_button.grid(row=0, column=9, padx=6)
+        self.disconnect_button.grid(row=0, column=11, padx=6)
 
         top2 = ttk.Frame(self, padding=(14, 0, 14, 8))
         top2.grid(row=1, column=0, sticky="ew")
@@ -753,11 +819,13 @@ class GalconGui(tk.Tk):
         body.columnconfigure(1, weight=4)
         body.rowconfigure(1, weight=1)
 
+        self.zone_frames = {}
         zones_frame = ttk.LabelFrame(body, text="Zones", padding=8)
         zones_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 10), pady=(0, 10))
         for index in range(4):
             zones_frame.columnconfigure(index, weight=1)
-            self._build_zone_card(zones_frame, index + 1, index)
+            self.zone_frames[index + 1] = self._build_zone_card(zones_frame, index + 1, index)
+        self._apply_model_ui()
 
         actions = ttk.LabelFrame(body, text="Device", padding=10)
         actions.grid(row=1, column=0, sticky="nsew", padx=(0, 10))
@@ -774,16 +842,15 @@ class GalconGui(tk.Tk):
         )
         ttk.Label(actions, text="Seasonal %").grid(row=1, column=0, sticky="e", padx=4, pady=4)
         self.seasonal_var = tk.IntVar(value=100)
-        ttk.Spinbox(actions, from_=0, to=250, textvariable=self.seasonal_var, width=9).grid(
-            row=1, column=1, sticky="w", padx=4, pady=4
-        )
+        self.seasonal_spinbox = ttk.Spinbox(actions, from_=0, to=250, textvariable=self.seasonal_var, width=9)
+        self.seasonal_spinbox.grid(row=1, column=1, sticky="w", padx=4, pady=4)
         self.seasonal_enabled_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(actions, text="Enabled", variable=self.seasonal_enabled_var).grid(
-            row=1, column=2, padx=4, pady=4, sticky="w"
+        self.seasonal_enabled_check = ttk.Checkbutton(actions, text="Enabled", variable=self.seasonal_enabled_var)
+        self.seasonal_enabled_check.grid(row=1, column=2, padx=4, pady=4, sticky="w")
+        self.seasonal_apply_button = self._connected_widget(
+            ttk.Button(actions, text="Apply", command=self._set_seasonal)
         )
-        self._connected_widget(ttk.Button(actions, text="Apply", command=self._set_seasonal)).grid(
-            row=1, column=3, padx=4, pady=4, sticky="ew"
-        )
+        self.seasonal_apply_button.grid(row=1, column=3, padx=4, pady=4, sticky="ew")
         ttk.Label(actions, text="Rain off days").grid(row=2, column=0, sticky="e", padx=4, pady=4)
         self.rainoff_var = tk.IntVar(value=0)
         ttk.Spinbox(actions, from_=0, to=99, textvariable=self.rainoff_var, width=9).grid(
@@ -806,10 +873,10 @@ class GalconGui(tk.Tk):
         selector.columnconfigure(3, weight=1)
         ttk.Label(selector, text="Zone").grid(row=0, column=0, sticky="w")
         self.edit_zone_var = tk.IntVar(value=1)
-        zone_select = ttk.Combobox(
+        self.zone_select = ttk.Combobox(
             selector, width=8, state="readonly", values=(1, 2, 3, 4), textvariable=self.edit_zone_var
         )
-        zone_select.grid(row=0, column=1, padx=(8, 16), sticky="w")
+        self.zone_select.grid(row=0, column=1, padx=(8, 16), sticky="w")
         zone_select.bind("<<ComboboxSelected>>", self._load_zone_from_spin)
         self._connected_widget(ttk.Button(selector, text="Refresh", command=self._refresh_programs)).grid(
             row=0, column=2, padx=(0, 8)
@@ -945,6 +1012,7 @@ class GalconGui(tk.Tk):
             "countdown": countdown_label,
             "minutes": minutes_var,
         }
+        return frame
 
     def _set_connected(self, connected):
         self.connected = connected
@@ -968,7 +1036,27 @@ class GalconGui(tk.Tk):
         self.busy_count = max(0, self.busy_count)
         self.busy_label.configure(text="Working..." if self.busy_count else "")
 
+    def _apply_model_ui(self):
+        """Hide zones 2-4 and disable seasonal adjustment for GL7001."""
+        gl7001 = self.model.get() == MODEL_GL7001
+        for zone, frame in self.zone_frames.items():
+            if gl7001 and zone > 1:
+                frame.grid_remove()
+            else:
+                frame.grid()
+        state = "disabled" if gl7001 else "normal"
+        self.seasonal_spinbox.configure(state=state)
+        self.seasonal_enabled_check.configure(state=state)
+        self.seasonal_apply_button.configure(state=state)
+        if gl7001:
+            self.seasonal_var.set(100)
+            self.seasonal_enabled_var.set(False)
+        self.edit_zone_var.set(1 if gl7001 else self.edit_zone_var.get())
+        self.zone_select.configure(values=(1,) if gl7001 else (1, 2, 3, 4))
+        self._sync_mode_controls()
+
     def _connect(self):
+        model = self.model.get()
         if self.connection_mode.get() == "mqtt":
             host = self.mqtt_host_var.get().strip()
             prefix = self.mqtt_prefix_var.get().strip()
@@ -983,6 +1071,7 @@ class GalconGui(tk.Tk):
                 self.mqtt_config.get("mqtt_username"),
                 self.mqtt_config.get("mqtt_password"),
                 bool(self.mqtt_config.get("mqtt_tls")),
+                model=model,
             )
             self.session.submit(self.session.connect())
             return
@@ -991,6 +1080,7 @@ class GalconGui(tk.Tk):
             messagebox.showerror("Invalid PIN", "PIN must be exactly 4 digits.")
             return
         mac = self.mac_var.get().strip()
+        self.session = GalconSession(self.ui_queue, model=model)
         self.session.submit(
             self.session.connect(
                 scan_time=float(self.scan_var.get()),
@@ -1311,16 +1401,26 @@ class GalconGui(tk.Tk):
         if not value or not any(value):
             self._log(f"[{ts()}] Status unavailable. {REPAIR_HINT}")
             return
-        if value[0] == 0xFF:
-            self.active_zone = None
-            self.active_zones.clear()
-            self.remaining_by_zone = {}
-            self.remaining_seconds = 0
+        if self.model == MODEL_GL7001:
+            decoded = gl7001_protocol.decode_status(value)
+            if decoded is None:
+                self._log(f"[{ts()}] Invalid GL7001 status frame: {value.hex()}")
+                return
+            self.active_zone = 1 if decoded["is_open"] else None
+            self.active_zones = {1} if decoded["is_open"] else set()
+            self.remaining_seconds = decoded["remaining_seconds"] if decoded["is_open"] else 0
+            self.remaining_by_zone = {1: self.remaining_seconds} if decoded["is_open"] else {}
         else:
-            self.active_zone = (value[0] & 0x0F) + 1
-            self.active_zones = {self.active_zone}
-            self.remaining_seconds = max(0, value[2] * 60 + value[3])
-            self.remaining_by_zone = {self.active_zone: self.remaining_seconds}
+            if value[0] == 0xFF:
+                self.active_zone = None
+                self.active_zones.clear()
+                self.remaining_by_zone = {}
+                self.remaining_seconds = 0
+            else:
+                self.active_zone = (value[0] & 0x0F) + 1
+                self.active_zones = {self.active_zone}
+                self.remaining_seconds = max(0, value[2] * 60 + value[3])
+                self.remaining_by_zone = {self.active_zone: self.remaining_seconds}
         self.status_seen_at = time.monotonic()
         self._render_zone_status()
 
@@ -1380,6 +1480,33 @@ class GalconGui(tk.Tk):
             self._log(f"[{ts()}] Zone {zone} not loaded yet - click Refresh.")
             return
         self.edit_zone_var.set(zone)
+        if self.model == MODEL_GL7001:
+            decoded = gl7001_protocol.decode_program(record)
+            if decoded is None:
+                self._log(f"[{ts()}] Zone {zone} program could not be decoded.")
+                return
+            self.edit_duration_var.set(decoded["duration_minutes"])
+            self.mode_var.set(decoded["mode"])
+            for idx, var in enumerate(self.day_vars):
+                var.set(bool(decoded["days_mask"] & (1 << idx)))
+            self.start_in_var.set(decoded["start_in_days"])
+            self.cadence_var.set(decoded["interval_days"] or 1)
+            if decoded["mode"] == "cyclic":
+                self.cyclic_hour_var.set(decoded["start_hour"])
+                self.cyclic_minute_var.set(self._nearest_five(decoded["start_minute"]))
+            for idx, w in enumerate(decoded["windows"]):
+                enabled = w is not None
+                self.window_enabled_vars[idx].set(enabled)
+                if enabled:
+                    self.window_hour_vars[idx].set(w["hour"])
+                    self.window_minute_vars[idx].set(self._nearest_five(w["minute"]))
+                else:
+                    self.window_hour_vars[idx].set(0)
+                    self.window_minute_vars[idx].set(0)
+                self._sync_window_enabled(idx)
+            self._sync_day_labels()
+            self._sync_mode_controls()
+            return
         self.edit_duration_var.set(record[1] * 60 + record[2])
         days = record[4]
         self.mode_var.set("cyclic" if days & 0x80 else "weekly")
@@ -1447,6 +1574,35 @@ class GalconGui(tk.Tk):
         self._connected_call(self.session.save_program(zone, record))
 
     def _build_program_record(self, base):
+        if self.model == MODEL_GL7001:
+            duration = int(self.edit_duration_var.get())
+            if duration < 0 or duration > 600:
+                raise ValueError("Duration must be between 0 and 600 minutes.")
+            mode = self.mode_var.get()
+            if mode == "cyclic":
+                return gl7001_protocol.build_cyclic_program(
+                    duration,
+                    int(self.start_in_var.get()),
+                    interval_days=int(self.cadence_var.get()),
+                    start_hour=int(self.cyclic_hour_var.get()),
+                    start_minute=int(self.cyclic_minute_var.get()),
+                )
+            days = 0
+            for idx, var in enumerate(self.day_vars):
+                if var.get():
+                    days |= 1 << idx
+            windows = []
+            for idx in range(4):
+                if self.window_enabled_vars[idx].get():
+                    windows.append(
+                        {
+                            "hour": int(self.window_hour_vars[idx].get()),
+                            "minute": int(self.window_minute_vars[idx].get()),
+                        }
+                    )
+                else:
+                    windows.append(None)
+            return gl7001_protocol.build_weekly_program(duration, days, windows)
         record = bytearray(base)
         duration = int(self.edit_duration_var.get())
         if duration < 0 or duration > 600:
