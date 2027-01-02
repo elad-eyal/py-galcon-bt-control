@@ -146,30 +146,41 @@ REPAIR_HINT = (
     "the PIN on its display), then re-run this command."
 )
 
-# All vendor characteristics live under this one service. Passing this to
-# BleakClient(services=...) restricts Windows' GATT discovery to just this
-# service instead of enumerating every service/characteristic/descriptor on
-# the device, which is the main source of the delay between "found" and
-# "connected" on Windows.
-SERVICE_UUID = "20900100-bdee-493a-aa74-a8137c9d43f0"
+# GL6100 protocol constants, frame builders, and decoders live in
+# gl6100_protocol.py (single source of truth) and are re-exported here so
+# existing imports from control_galcon keep working unchanged. gl7001_protocol.py
+# is the pure equivalent for the GL7001A single-zone controller.
+from gl6100_protocol import (  # noqa: E402
+    SERVICE_UUID,
+    CHAR_COMMAND,
+    CHAR_STATUS,
+    CHAR_VALVE,
+    CHAR_PIN,
+    CHAR_POLL,
+    STATUS_POLL,
+    SEASONAL_DISABLED_PERCENT,
+    DEFAULT_SEASONAL_PERCENT,
+    BATTERY_LOW_THRESHOLD_9V,
+    BATTERY_LOW_THRESHOLD_18V,
+    TRANSITIONAL_ZONE_CODES,
+    DAY_NAMES,
+    WEEKDAY_SLUGS,
+    VALVE_COUNT,
+)
+import gl6100_protocol
+import gl7001_protocol
 
-CHAR_COMMAND = "20900101-bdee-493a-aa74-a8137c9d43f0"
-CHAR_STATUS = "20900102-bdee-493a-aa74-a8137c9d43f0"
-CHAR_VALVE = "20900103-bdee-493a-aa74-a8137c9d43f0"
-CHAR_PIN = "20900105-bdee-493a-aa74-a8137c9d43f0"
-CHAR_POLL = "20900106-bdee-493a-aa74-a8137c9d43f0"
+# Supported device models. The model is chosen once (config/CLI flag); there is
+# no changing device models on the fly. Default model remains gl6100 so existing
+# configs and behavior are unchanged.
+MODEL_GL6100 = "gl6100"
+MODEL_GL7001 = "gl7001"
+MODELS = (MODEL_GL6100, MODEL_GL7001)
 
-STATUS_POLL = bytes([0x02, 0x00])
-SEASONAL_DISABLED_PERCENT = 100
-DEFAULT_SEASONAL_PERCENT = 110
-# Reported from official-app analysis. The raw LE16 field is live-verified;
-# the threshold boundaries and 18 V branch still need hardware confirmation.
-BATTERY_LOW_THRESHOLD_9V = 2500
-BATTERY_LOW_THRESHOLD_18V = 2947
 
-# After closing one member of a pair, the surviving zone can briefly use this
-# compact single-zone form with its countdown in bytes 5-6.
-TRANSITIONAL_ZONE_CODES = {0x0F: 1, 0x1F: 2, 0x2F: 3, 0x3F: 4}
+def protocol_for(model: str):
+    """Return the pure protocol module for the given device model."""
+    return gl7001_protocol if model == MODEL_GL7001 else gl6100_protocol
 
 
 def ts() -> str:
@@ -347,22 +358,41 @@ def build_rainoff_payload(days: int) -> bytes:
 DAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
 
 
-async def read_schedule(client, zone: int, label_prefix="", debug=False, display=True):
+async def read_schedule(client, zone: int, label_prefix="", debug=False, display=True, model: str = MODEL_GL6100):
     """
-    Query zone N's 20-byte schedule record.
+    Query zone N's schedule record.
 
-    Write 01 0N to CHAR_POLL (20900106), then read CHAR_COMMAND (20900101).
-    Reply byte0 echoes N.
+    GL6100: write 01 0N to CHAR_POLL (20900106), then read CHAR_COMMAND
+    (20900101). Reply byte0 echoes N.
 
-    GOTCHA: zone 2's select opcode (01 02) is byte-identical to the old
-    wake/info opcode some scripts sent over CHAR_COMMAND. That is unsafe
-    because CHAR_COMMAND is also the schedule-save characteristic. Retry
-    with a short settle delay until byte0 echoes the zone.
+    GL7001: single-zone (zone 1 only). Read the 20-byte active program record
+    from CHAR_PROGRAM (e8680101) directly; there is no zone selector.
     """
+    proto = protocol_for(model)
+    if model == MODEL_GL7001:
+        if zone != 1:
+            print(f"[{ts()}] GL7001 is single-zone; only zone 1 exists.")
+            return None
+        try:
+            value = bytes(await client.read_gatt_char(proto.CHAR_PROGRAM))
+        except Exception as exc:  # noqa: BLE001
+            print(f"[{ts()}] zone {zone} program read failed: {exc}")
+            return None
+        if debug:
+            print(f"[{ts()}] {label_prefix}zone {zone} program: {hexdump(value)}")
+        if not value or len(value) != 20:
+            print(f"[{ts()}] {label_prefix}zone {zone} program read failed.")
+            print(f"[{ts()}] {REPAIR_HINT}")
+            return None
+        if display:
+            _print_gl7001_program(value)
+        return value
+
+    # GL6100 path below.
     value = None
     for attempt in range(4):
         try:
-            await client.write_gatt_char(CHAR_POLL, bytes([0x01, zone]), response=True)
+            await client.write_gatt_char(proto.CHAR_POLL, bytes([0x01, zone]), response=True)
         except Exception as exc:  # noqa: BLE001
             print(f"[{ts()}] zone {zone} select failed: {exc}")
             return None
@@ -370,7 +400,7 @@ async def read_schedule(client, zone: int, label_prefix="", debug=False, display
         await asyncio.sleep(0.3)
 
         try:
-            value = bytes(await client.read_gatt_char(CHAR_COMMAND))
+            value = bytes(await client.read_gatt_char(proto.CHAR_COMMAND))
         except Exception as exc:  # noqa: BLE001
             print(f"[{ts()}] zone {zone} schedule read failed: {exc}")
             return None
@@ -405,6 +435,30 @@ async def read_schedule(client, zone: int, label_prefix="", debug=False, display
         print(f"       window2     : {value[7]:02d}:{value[8]:02d}")
         print(f"       window3     : {value[9]:02d}:{value[10]:02d}")
     return value
+
+
+def _print_gl7001_program(record: bytes):
+    """Pretty-print a GL7001 20-byte program record."""
+    decoded = gl7001_protocol.decode_program(record)
+    if decoded is None:
+        print("       (invalid program record)")
+        return
+    print(f"       duration    : {decoded['duration_minutes']} min total")
+    print(f"       mode        : {decoded['mode']}")
+    if decoded["mode"] == "weekly":
+        active = [gl7001_protocol.DAY_NAMES[b] for b in range(7) if decoded["days_mask"] & (1 << b)]
+        print(f"       days        : {', '.join(active) or 'none'} (mask {decoded['days_mask']:#04x})")
+    else:
+        print(
+            f"       start-in    : {decoded['start_in_days']} days"
+            f", cadence         : every {decoded['interval_days']}d / {decoded['interval_hours']}h"
+            f", start time      : {decoded['start_hour']:02d}:{decoded['start_minute']:02d}"
+        )
+    for i, w in enumerate(decoded["windows"], 1):
+        if w is None:
+            print(f"       window {i}    : off")
+        else:
+            print(f"       window {i}    : {w['hour']:02d}:{w['minute']:02d}")
 
 
 def _format_days(days: int) -> str:
@@ -453,10 +507,15 @@ def print_program_windows(records: dict[int, bytes]):
         print(line(row))
 
 
-async def read_program_windows(client, debug=False):
+async def read_program_windows(client, debug=False, model: str = MODEL_GL6100):
+    if model == MODEL_GL7001:
+        record = await read_schedule(client, 1, debug=debug, display=False, model=model)
+        if record:
+            _print_gl7001_program(record)
+        return {1: record} if record else {}
     records = {}
     for zone in range(1, 5):
-        records[zone] = await read_schedule(client, zone, debug=debug, display=False)
+        records[zone] = await read_schedule(client, zone, debug=debug, display=False, model=model)
     print_program_windows(records)
     return records
 
@@ -509,24 +568,38 @@ def modify_schedule(
     return bytes(out)
 
 
-async def write_schedule(client, zone: int, record: bytes, debug=False):
-    """Save a (modified) 20-byte schedule record back to 20900101."""
-    return await write_char(client, CHAR_COMMAND, record, f"SAVE zone {zone} schedule", debug=debug)
+async def write_schedule(client, zone: int, record: bytes, debug=False, model: str = MODEL_GL6100):
+    """Save a (modified) schedule record back to the controller.
 
-
-async def find_device(scan_time: float, mac: str | None = None):
-    """The GL6100 advertises infrequently, so scan patiently.
-
-    Matching is always done by name (NAME_HINT); a saved MAC address is only
-    used to disambiguate if more than one matching device is nearby.
+    GL6100: write the 20-byte record to CHAR_COMMAND (20900101).
+    GL7001: write the 20-byte program record to CHAR_PROGRAM (e8680101); zone
+    must be 1.
     """
-    print(f"[{ts()}] Scanning up to {scan_time:.0f}s for the valve...")
+    proto = protocol_for(model)
+    if model == MODEL_GL7001:
+        if zone != 1:
+            raise ValueError("GL7001 is single-zone; only zone 1 exists.")
+        char = proto.CHAR_PROGRAM
+    else:
+        char = proto.CHAR_COMMAND
+    return await write_char(client, char, record, f"SAVE zone {zone} schedule", debug=debug)
+
+
+async def find_device(scan_time: float, mac: str | None = None, model: str = MODEL_GL6100):
+    """Scan for the controller of the given model.
+
+    Matching is always done by the model's advertised name hint; a saved MAC
+    address is only used to disambiguate if more than one matching device is
+    nearby.
+    """
+    name_hint = protocol_for(model).NAME_HINT
+    print(f"[{ts()}] Scanning up to {scan_time:.0f}s for the {model} valve...")
     found = asyncio.Event()
     holder = {}
 
     def cb(device, adv):
         name = device.name or adv.local_name or ""
-        if (mac and device.address.upper() == mac.upper()) or NAME_HINT in name.lower():
+        if (mac and device.address.upper() == mac.upper()) or name_hint in name.lower():
             holder["dev"] = device
             holder["rssi"] = adv.rssi
             found.set()
@@ -563,7 +636,7 @@ class _ConnectedClientCM:
         await self.client.disconnect()
 
 
-async def quick_connect(mac: str, timeout: float, disconnected_callback=None):
+async def quick_connect(mac: str, timeout: float, disconnected_callback=None, model: str = MODEL_GL6100):
     """
     Connect directly by MAC address instead of running our own BleakScanner
     first.
@@ -576,11 +649,13 @@ async def quick_connect(mac: str, timeout: float, disconnected_callback=None):
     only helps when the device was already seen very recently (e.g. by a
     scan earlier in the same process). Opt-in only; see --quick-connect.
     """
+    service_uuid = protocol_for(model).SERVICE_UUID
+    services = [service_uuid] if service_uuid else None
     client = BleakClient(
         mac,
         timeout=timeout,
         disconnected_callback=disconnected_callback,
-        services=[SERVICE_UUID],
+        services=services,
         winrt=dict(use_cached_services=True),
     )
     await client.connect()
@@ -603,20 +678,30 @@ async def write_char(client, uuid, payload, label, debug=False):
     return False
 
 
-async def wake_controller(client, debug=False):
-    """Use the non-schedule status poll as a harmless keepalive/wake poke."""
+async def wake_controller(client, debug=False, model: str = MODEL_GL6100):
+    """Session refresh / keepalive poke for the selected model.
+
+    GL6100: write 02 00 to 20900106 (harmless, not the schedule char).
+    GL7001: write 01 02 to e8680201 to open a session before reads/writes.
+    """
+    proto = protocol_for(model)
+    poll_char = proto.CHAR_POLL
+    poll_frame = proto.SESSION_REFRESH if model == MODEL_GL7001 else STATUS_POLL
     try:
-        await client.write_gatt_char(CHAR_POLL, STATUS_POLL, response=True)
+        await client.write_gatt_char(poll_char, poll_frame, response=True)
         if debug:
-            print(f"[{ts()}] wake poll: wrote {hexdump(STATUS_POLL)}")
+            print(f"[{ts()}] wake poll: wrote {hexdump(poll_frame)} to {poll_char[:8]} ({model})")
         return True
     except Exception as exc:  # noqa: BLE001
         print(f"[{ts()}] wake poll failed: {exc}")
         return False
 
 
-async def enroll_controller(client, pin_timeout=30.0, debug=False):
-    """Run the application-level enrollment exchange."""
+async def enroll_controller(client, pin_timeout=30.0, debug=False, model: str = MODEL_GL6100):
+    """Run the application-level enrollment exchange (GL6100 only)."""
+    if model == MODEL_GL7001:
+        print("GL7001 does not require application-level enrollment (no BLE pairing/PIN).")
+        return True
     await client.write_gatt_char(CHAR_POLL, STATUS_POLL, response=True)
     if debug:
         print(f"[{ts()}] enrollment probe: wrote {hexdump(STATUS_POLL)} to 20900106")
@@ -662,14 +747,18 @@ class StatusCache:
         return self.value
 
 
-async def read_status(client, label="status", debug=False, status_cache=None):
-    # The app always writes 02 00 to 20900106 immediately before reading
-    # status - without this poke, 20900102 reads back all zeros even while
-    # a zone is genuinely running.
+async def read_status(client, label="status", debug=False, status_cache=None, model: str = MODEL_GL6100):
+    # The app always writes a session/status poke immediately before reading
+    # status - without this poke the status characteristic reads back all zeros
+    # even while a zone is genuinely running.
+    proto = protocol_for(model)
+    poll_char = proto.CHAR_POLL
+    poll_frame = proto.SESSION_REFRESH if model == MODEL_GL7001 else STATUS_POLL
+    status_char = proto.CHAR_STATUS
     value = None
     for attempt in range(3):
         try:
-            await client.write_gatt_char(CHAR_POLL, STATUS_POLL, response=True)
+            await client.write_gatt_char(poll_char, poll_frame, response=True)
         except Exception as exc:  # noqa: BLE001
             print(f"[{ts()}] status poll write failed: {exc}")
 
@@ -678,7 +767,7 @@ async def read_status(client, label="status", debug=False, status_cache=None):
             value = await status_cache.wait_fresh(timeout=1.0)
         if value is None:
             try:
-                value = bytes(await client.read_gatt_char(CHAR_STATUS))
+                value = bytes(await client.read_gatt_char(status_char))
             except Exception as exc:  # noqa: BLE001
                 print(f"[{ts()}] {label}: read failed: {exc}")
                 return None
@@ -696,27 +785,49 @@ async def read_status(client, label="status", debug=False, status_cache=None):
         print("       (all zeros - device did not authorize this session)")
         print(f"[{ts()}] {REPAIR_HINT}")
     else:
-        decode_status(value, debug=debug)
+        decode_status(value, debug=debug, model=model)
     return value
 
 
-def decode_status(value: bytes, debug=False):
+def decode_status(value: bytes, debug=False, model: str = MODEL_GL6100):
     """
-    Print a human-friendly breakdown of the 20900102 status frame.
+    Print a human-friendly breakdown of a status frame.
 
-    byte0 is 0xff while idle. Active frames seen from different controller
-    firmware revisions use 0xf0-0xf3 for one zone. In compact multi-zone
-    frames, the high and low nibbles are zero-based zone indices, with timers
-    in bytes 2-3 and 5-6. During pair shutdown, 0x0f, 0x1f, 0x2f, and 0x3f
-    identify surviving zones 1-4 respectively, with time at bytes 5-6.
+    GL6100 (20-byte 20900102): byte0 is 0xff while idle; active frames use
+    0xf0-0xf3 for one zone or nibble-encoded zone indices with timers in
+    bytes 2-3 and 5-6.
 
-    bytes[2:3] count down in whole seconds while active; bytes[2:4]
-    together are [minutes][seconds] remaining.
-
-    bytes 10-11 are a little-endian raw battery ADC level. This is not a
-    percentage or a voltage measurement. Bit 6 of byte 1 selects the
-    controller's 9 V or 18 V input class and its low-battery threshold.
+    GL7001 (7-byte e8680102): valid only when high nibble is 0x50; byte0 bit0
+    is the valve state, byte6 is 0x00 normal / 1..254 Rain Off days / 0xFF
+    locked.
     """
+    if model == MODEL_GL7001:
+        decoded = gl7001_protocol.decode_status(value)
+        if decoded is None:
+            if debug:
+                print(f"       [DEBUG] Raw hex: {hexdump(value)}")
+            return
+        is_open = decoded["is_open"]
+        status_str = "OPEN" if is_open else "IDLE"
+        print(f"       ╔{'═' * 40}╗")
+        print(f"       ║ STATUS: {status_str:<31}║")
+        print(f"       ╠{'═' * 40}╣")
+        if decoded["is_locked"]:
+            print(f"       ║ {'Valve locked':<39}║")
+        if decoded["rainoff_days"]:
+            print(f"       ║ {'Rain off: ' + str(decoded['rainoff_days']) + ' day(s)':<39}║")
+        if is_open:
+            mins, secs = divmod(decoded["remaining_seconds"], 60)
+            print(f"       ║ {'Zone 1: ' + f'{mins:2d}m {secs:02d}s':<39}║")
+            print(f"       ║ {'remaining: ' + str(decoded['remaining_seconds']) + 's':<39}║")
+        if decoded["battery_low"]:
+            print(f"       ║ {'Battery: LOW':<39}║")
+        print(f"       ╚{'═' * 40}╝")
+        if debug:
+            print(f"       [DEBUG] Raw hex: {hexdump(value)}")
+            print(f"       [DEBUG] decoded: {decoded}")
+        return
+
     if len(value) < 20:
         return
 
@@ -794,7 +905,7 @@ async def read_battery(client):
     return value
 
 
-async def close_zone(client, zone, debug=False, status_cache=None):
+async def close_zone(client, zone, debug=False, status_cache=None, model: str = MODEL_GL6100):
     """
     Close a zone and poll status until the device reflects it as closed.
 
@@ -802,15 +913,26 @@ async def close_zone(client, zone, debug=False, status_cache=None):
     the zone as running - the device needs a moment to update - so poll a
     few times before reporting the final state.
     """
-    ok = await write_char(client, CHAR_VALVE, build_close_payload(zone), f"CLOSE zone {zone}", debug=debug)
+    proto = protocol_for(model)
+    if model == MODEL_GL7001:
+        if zone != 1:
+            print(f"[{ts()}] GL7001 is single-zone; only zone 1 exists.")
+            return None
+        payload = proto.build_close()
+    else:
+        payload = build_close_payload(zone)
+    ok = await write_char(client, proto.CHAR_VALVE, payload, f"CLOSE zone {zone}", debug=debug)
     if not ok:
         return None
 
+    poll_char = proto.CHAR_POLL
+    poll_frame = proto.SESSION_REFRESH if model == MODEL_GL7001 else STATUS_POLL
+    status_char = proto.CHAR_STATUS
     value = None
     for attempt in range(10):
         await asyncio.sleep(0.5 if attempt else 1.0)
         try:
-            await client.write_gatt_char(CHAR_POLL, STATUS_POLL, response=True)
+            await client.write_gatt_char(poll_char, poll_frame, response=True)
         except Exception as exc:  # noqa: BLE001
             print(f"[{ts()}] status read failed: {exc}")
             break
@@ -821,12 +943,17 @@ async def close_zone(client, zone, debug=False, status_cache=None):
                 continue
         else:
             try:
-                value = bytes(await client.read_gatt_char(CHAR_STATUS))
+                value = bytes(await client.read_gatt_char(status_char))
             except Exception as exc:  # noqa: BLE001
                 print(f"[{ts()}] status read failed: {exc}")
                 break
-        if not value or value[0] == 0xFF or (value[0] & 0x0F) + 1 != zone:
-            break
+        if model == MODEL_GL7001:
+            decoded = gl7001_protocol.decode_status(value) if value else None
+            if decoded is None or not decoded["is_open"]:
+                break
+        else:
+            if not value or value[0] == 0xFF or (value[0] & 0x0F) + 1 != zone:
+                break
 
     if value is None:
         print(f"[{ts()}] No fresh status received after close; try 'status' again.")
@@ -838,7 +965,7 @@ async def close_zone(client, zone, debug=False, status_cache=None):
         print("       (all zeros - device did not authorize this session)")
         print(f"[{ts()}] {REPAIR_HINT}")
     else:
-        decode_status(value, debug=debug)
+        decode_status(value, debug=debug, model=model)
     return value
 
 
@@ -953,29 +1080,55 @@ async def interactive_session(client, args):
         elif cmd == "open":
             zone = int(parts[1]) if len(parts) > 1 else args.zone
             minutes = int(parts[2]) if len(parts) > 2 else args.minutes
-            if not 1 <= zone <= 4:
-                print("zone must be 1-4")
-                continue
-            payload = build_open_payload(zone, minutes)
-            await write_char(client, CHAR_VALVE, payload, f"OPEN zone {zone} for {minutes} min", debug=args.debug)
+            model = getattr(args, "model", MODEL_GL6100)
+            if model == MODEL_GL7001:
+                if zone != 1:
+                    print("GL7001 is single-zone; only zone 1 exists.")
+                    continue
+                payload = gl7001_protocol.build_open_timed_minutes(minutes)
+                await write_char(
+                    client, gl7001_protocol.CHAR_CONTROL, payload, f"OPEN zone 1 for {minutes} min", debug=args.debug
+                )
+            else:
+                if not 1 <= zone <= 4:
+                    print("zone must be 1-4")
+                    continue
+                payload = build_open_payload(zone, minutes)
+                await write_char(client, CHAR_VALVE, payload, f"OPEN zone {zone} for {minutes} min", debug=args.debug)
             await asyncio.sleep(1.0)
-            await read_status(client, "status after open", debug=args.debug, status_cache=args.status_cache)
+            await read_status(
+                client, "status after open", debug=args.debug, status_cache=args.status_cache, model=model
+            )
 
         elif cmd == "close":
             zone = int(parts[1]) if len(parts) > 1 else args.zone
-            if not 1 <= zone <= 4:
+            model = getattr(args, "model", MODEL_GL6100)
+            if model == MODEL_GL7001:
+                if zone != 1:
+                    print("GL7001 is single-zone; only zone 1 exists.")
+                    continue
+            elif not 1 <= zone <= 4:
                 print("zone must be 1-4")
                 continue
-            await close_zone(client, zone, debug=args.debug, status_cache=args.status_cache)
+            await close_zone(client, zone, debug=args.debug, status_cache=args.status_cache, model=model)
 
         elif cmd == "status":
-            await read_status(client, "status", debug=args.debug, status_cache=args.status_cache)
+            await read_status(
+                client,
+                "status",
+                debug=args.debug,
+                status_cache=args.status_cache,
+                model=getattr(args, "model", MODEL_GL6100),
+            )
 
         elif cmd in ("programs", "windows"):
-            await read_program_windows(client, debug=args.debug)
+            await read_program_windows(client, debug=args.debug, model=getattr(args, "model", MODEL_GL6100))
 
         elif cmd == "battery":
-            await read_battery(client)
+            if getattr(args, "model", MODEL_GL6100) == MODEL_GL7001:
+                print("GL7001 does not expose raw battery diagnostics; use 'status' for battery-low state.")
+            else:
+                await read_battery(client)
 
         elif cmd == "schedule":
             if len(parts) < 2:
@@ -986,10 +1139,20 @@ async def interactive_session(client, args):
             except ValueError:
                 print("zone must be 1-4")
                 continue
+            model = getattr(args, "model", MODEL_GL6100)
+            if model == MODEL_GL7001:
+                if zone != 1:
+                    print("GL7001 is single-zone; only zone 1 exists.")
+                    continue
+                record = await read_schedule(client, zone, debug=args.debug, model=model)
+                if record is None or len(parts) == 2:
+                    continue
+                print("GL7001 program editing via the interactive CLI is not supported; use the MQTT bridge or GUI.")
+                continue
             if not 1 <= zone <= 4:
                 print("zone must be 1-4")
                 continue
-            record = await read_schedule(client, zone, debug=args.debug)
+            record = await read_schedule(client, zone, debug=args.debug, model=model)
             if record is None or len(parts) == 2:
                 continue
             try:
@@ -1000,11 +1163,15 @@ async def interactive_session(client, args):
             if not kwargs:
                 continue
             new_record = modify_schedule(record, **kwargs)
-            await write_schedule(client, zone, new_record, debug=args.debug)
+            await write_schedule(client, zone, new_record, debug=args.debug, model=model)
             await asyncio.sleep(0.5)
-            await read_schedule(client, zone, label_prefix="confirm: ", debug=args.debug)
+            await read_schedule(client, zone, label_prefix="confirm: ", debug=args.debug, model=model)
 
         elif cmd == "seasonal":
+            model = getattr(args, "model", MODEL_GL6100)
+            if model == MODEL_GL7001:
+                print("GL7001 does not support seasonal adjustment (always 100%, read-only).")
+                continue
             if len(parts) < 2:
                 print("Usage: seasonal <percent>")
                 continue
@@ -1025,8 +1192,24 @@ async def interactive_session(client, args):
             except ValueError:
                 print("days must be an integer")
                 continue
-            payload = build_rainoff_payload(days)
-            await write_char(client, CHAR_VALVE, payload, f"RAIN OFF {days} days", debug=args.debug)
+            model = getattr(args, "model", MODEL_GL6100)
+            if model == MODEL_GL7001:
+                if days == 0:
+                    payload = gl7001_protocol.build_rainoff_cancel()
+                else:
+                    if not 1 <= days <= 0xFE:
+                        print("rain-off days must be 1..254 for GL7001")
+                        continue
+                    payload = gl7001_protocol.build_rainoff_set(days)
+                await write_char(
+                    client, gl7001_protocol.CHAR_CONTROL, payload, f"RAIN OFF {days} days", debug=args.debug
+                )
+            else:
+                if not 0 <= days <= 255:
+                    print("rain-off days must be 0-255")
+                    continue
+                payload = build_rainoff_payload(days)
+                await write_char(client, CHAR_VALVE, payload, f"RAIN OFF {days} days", debug=args.debug)
 
         else:
             print("Unknown command. Type 'help' for the list of commands.")
@@ -1047,25 +1230,31 @@ async def run(args):
     # it can waste --quick-timeout seconds before falling back on a cold
     # start. So this is opt-in only (--quick-connect), not the default path.
     client_cm = None
+    model = getattr(args, "model", MODEL_GL6100)
+    proto = protocol_for(model)
     if args.mac and args.quick_connect:
         try:
             print(f"[{ts()}] Trying quick connect to {args.mac} (skipping scan)...")
-            quick_client = await quick_connect(args.mac, args.quick_timeout, disconnected_callback=on_disconnect)
+            quick_client = await quick_connect(
+                args.mac, args.quick_timeout, disconnected_callback=on_disconnect, model=model
+            )
             print(f"[{ts()}] Quick connect succeeded (skipped scan).")
             client_cm = _ConnectedClientCM(quick_client)
         except Exception as exc:  # noqa: BLE001
             print(f"[{ts()}] Quick connect failed: {type(exc).__name__}: {exc}. Falling back to scan.")
 
     if client_cm is None:
-        device = await find_device(args.scan_time, mac=args.mac)
+        device = await find_device(args.scan_time, mac=args.mac, model=model)
         if device is None:
             print("Valve not found. It advertises infrequently - try again, or press a button on the unit to wake it.")
             return 1
+        # GL7001 advertises multiple services; do not scope discovery to one.
+        services = [proto.SERVICE_UUID] if proto.SERVICE_UUID else None
         client_cm = BleakClient(
             device,
             timeout=30.0,
             disconnected_callback=on_disconnect,
-            services=[SERVICE_UUID],
+            services=services,
             winrt=dict(use_cached_services=True),
         )
 
@@ -1085,37 +1274,44 @@ async def run(args):
         async with client_cm as client:
             print(f"[{ts()}] Connected.")
 
-            for uuid, callback in ((CHAR_COMMAND, on_notify), (CHAR_STATUS, on_status_notify)):
+            # Subscribe to status (and program/command) so the status cache
+            # stays fresh via notifications where supported.
+            notify_uuids = [proto.CHAR_STATUS]
+            if model == MODEL_GL6100:
+                notify_uuids.append(proto.CHAR_COMMAND)
+            else:
+                notify_uuids.append(proto.CHAR_PROGRAM)
+            for uuid, callback in ((notify_uuids[0], on_status_notify), (notify_uuids[1], on_notify)):
                 try:
                     await client.start_notify(uuid, callback)
                 except Exception as exc:  # noqa: BLE001
                     print(f"[{ts()}] notify subscribe failed on {uuid[:8]}: {exc}")
 
             if args.enroll:
-                success = await enroll_controller(client, args.pin_timeout, debug=args.debug)
+                success = await enroll_controller(client, args.pin_timeout, debug=args.debug, model=model)
                 return 0 if success else 1
 
-            # 1. Wake/refresh the device with the non-schedule status poll.
-            # Do not write 01 02 to CHAR_COMMAND here: that characteristic is
-            # also used for schedule records, and 01 02 can be interpreted as
-            # zone 1 duration = 2h00m on this controller.
-            await wake_controller(client, debug=args.debug)
+            # 1. Wake/refresh the device with the session/status poll.
+            await wake_controller(client, debug=args.debug, model=model)
             await asyncio.sleep(0.5)
 
-            # 2. Optional application-level PIN register write. This is separate
-            # from BLE Passkey Entry pairing and is not needed for normal control.
+            # 2. Optional application-level PIN register write (GL6100 only;
+            # GL7001 does not use BLE pairing/PIN for normal control).
             if args.send_pin:
-                if not args.pin:
+                if model == MODEL_GL7001:
+                    print(f"[{ts()}] --send-pin is not applicable to GL7001.")
+                elif not args.pin:
                     print(f"[{ts()}] --send-pin needs --pin")
                 else:
-                    await write_char(client, CHAR_PIN, pin_to_bytes(args.pin), "pin", debug=args.debug)
+                    await write_char(client, proto.CHAR_PIN, pin_to_bytes(args.pin), "pin", debug=args.debug)
                     await asyncio.sleep(0.5)
 
-            if args.debug:
+            if args.debug and proto.CHAR_PIN is not None:
                 try:
-                    stored = bytes(await client.read_gatt_char(CHAR_PIN))
+                    stored = bytes(await client.read_gatt_char(proto.CHAR_PIN))
                     print(
-                        f"[{ts()}] PIN register 20900105 = {hexdump(stored)}  -> PIN {''.join(str(b) for b in stored)}"
+                        f"[{ts()}] PIN register {proto.CHAR_PIN[:8]} = {hexdump(stored)}  -> PIN "
+                        f"{''.join(str(b) for b in stored)}"
                     )
                 except Exception as exc:  # noqa: BLE001
                     print(f"[{ts()}] could not read PIN register: {exc}")
@@ -1125,11 +1321,16 @@ async def run(args):
 
             if args.read_schedule or args.write_schedule:
                 zone = args.read_schedule or args.write_schedule
-                record = await read_schedule(client, zone, debug=args.debug)
+                record = await read_schedule(client, zone, debug=args.debug, model=model)
                 if record is None:
                     return 1
 
                 if args.write_schedule:
+                    if model == MODEL_GL7001:
+                        print(
+                            "GL7001 program editing via --write-schedule is not supported; use the MQTT bridge or GUI."
+                        )
+                        return 0
                     if not any(
                         v is not None
                         for v in (
@@ -1156,16 +1357,18 @@ async def run(args):
                         cadence_days=args.set_cadence,
                         start_in_days=args.set_start_in,
                     )
-                    await write_schedule(client, zone, new_record, debug=args.debug)
+                    await write_schedule(client, zone, new_record, debug=args.debug, model=model)
                     await asyncio.sleep(0.5)
-                    await read_schedule(client, zone, label_prefix="confirm: ", debug=args.debug)
+                    await read_schedule(client, zone, label_prefix="confirm: ", debug=args.debug, model=model)
                 return 0
 
             if args.raw is not None:
                 payload = bytes.fromhex(args.raw)
-                await write_char(client, CHAR_VALVE, payload, "RAW", debug=args.debug)
+                await write_char(client, proto.CHAR_VALVE, payload, "RAW", debug=args.debug)
                 await asyncio.sleep(1.0)
-                await read_status(client, "status after raw", debug=args.debug, status_cache=args.status_cache)
+                await read_status(
+                    client, "status after raw", debug=args.debug, status_cache=args.status_cache, model=model
+                )
                 if args.hold:
                     await asyncio.sleep(args.hold)
                     await read_status(client, "status during hold", debug=args.debug, status_cache=args.status_cache)
@@ -1174,47 +1377,86 @@ async def run(args):
             if args.status:
                 if args.hold:
                     await asyncio.sleep(args.hold)
-                    await read_status(client, "status after hold", debug=args.debug, status_cache=args.status_cache)
+                    await read_status(
+                        client, "status after hold", debug=args.debug, status_cache=args.status_cache, model=model
+                    )
                 else:
-                    await read_status(client, "status", debug=args.debug, status_cache=args.status_cache)
+                    await read_status(client, "status", debug=args.debug, status_cache=args.status_cache, model=model)
                 return 0
 
             if args.programs:
-                await read_program_windows(client, debug=args.debug)
+                await read_program_windows(client, debug=args.debug, model=model)
                 return 0
 
             if args.battery:
-                await read_battery(client)
+                if model == MODEL_GL7001:
+                    print("GL7001 does not expose raw battery diagnostics; use 'status' for battery-low state.")
+                else:
+                    await read_battery(client)
                 return 0
 
             if args.set_seasonal is not None:
-                payload = build_seasonal_payload(args.set_seasonal)
-                await write_char(
-                    client, CHAR_VALVE, payload, f"SEASONAL ADJUSTMENT {args.set_seasonal}%", debug=args.debug
-                )
+                if model == MODEL_GL7001:
+                    print("GL7001 does not support seasonal adjustment (always 100%, read-only).")
+                else:
+                    payload = build_seasonal_payload(args.set_seasonal)
+                    await write_char(
+                        client, proto.CHAR_VALVE, payload, f"SEASONAL ADJUSTMENT {args.set_seasonal}%", debug=args.debug
+                    )
                 return 0
 
             if args.set_rainoff is not None:
-                payload = build_rainoff_payload(args.set_rainoff)
-                await write_char(client, CHAR_VALVE, payload, f"RAIN OFF {args.set_rainoff} days", debug=args.debug)
+                if model == MODEL_GL7001:
+                    if not 0 <= args.set_rainoff <= 0xFE:
+                        print("rain-off days must be 0..254 for GL7001")
+                        return 0
+                    if args.set_rainoff == 0:
+                        payload = gl7001_protocol.build_rainoff_cancel()
+                    else:
+                        payload = gl7001_protocol.build_rainoff_set(args.set_rainoff)
+                    await write_char(
+                        client, proto.CHAR_VALVE, payload, f"RAIN OFF {args.set_rainoff} days", debug=args.debug
+                    )
+                else:
+                    payload = build_rainoff_payload(args.set_rainoff)
+                    await write_char(
+                        client, proto.CHAR_VALVE, payload, f"RAIN OFF {args.set_rainoff} days", debug=args.debug
+                    )
                 return 0
 
             # 3. Drive the valve.
             if args.open:
-                payload = build_open_payload(args.zone, args.minutes)
-                await write_char(
-                    client, CHAR_VALVE, payload, f"OPEN zone {args.zone} for {args.minutes} min", debug=args.debug
-                )
+                if model == MODEL_GL7001:
+                    if args.zone != 1:
+                        print("GL7001 is single-zone; only zone 1 exists.")
+                        return 0
+                    payload = gl7001_protocol.build_open_timed_minutes(args.minutes)
+                    await write_char(
+                        client, proto.CHAR_VALVE, payload, f"OPEN zone 1 for {args.minutes} min", debug=args.debug
+                    )
+                else:
+                    payload = build_open_payload(args.zone, args.minutes)
+                    await write_char(
+                        client,
+                        proto.CHAR_VALVE,
+                        payload,
+                        f"OPEN zone {args.zone} for {args.minutes} min",
+                        debug=args.debug,
+                    )
                 await asyncio.sleep(1.0)
-                await read_status(client, "status after open", debug=args.debug, status_cache=args.status_cache)
+                await read_status(
+                    client, "status after open", debug=args.debug, status_cache=args.status_cache, model=model
+                )
 
                 if args.hold:
                     print(f"[{ts()}] Holding {args.hold}s...")
                     await asyncio.sleep(args.hold)
-                    await read_status(client, "status during hold", debug=args.debug, status_cache=args.status_cache)
+                    await read_status(
+                        client, "status during hold", debug=args.debug, status_cache=args.status_cache, model=model
+                    )
 
             if args.close or (args.open and args.hold):
-                await close_zone(client, args.zone, debug=args.debug, status_cache=args.status_cache)
+                await close_zone(client, args.zone, debug=args.debug, status_cache=args.status_cache, model=model)
     except Exception as exc:  # noqa: BLE001
         print(f"[{ts()}] Connection/session failed: {type(exc).__name__}: {exc}")
         print(f"[{ts()}] {REPAIR_HINT}")
@@ -1244,11 +1486,19 @@ def main():
     )
     parser.add_argument("--send-pin", action="store_true", help="Also write the PIN to 20900105. Not needed.")
     parser.add_argument(
+        "--model",
+        choices=MODELS,
+        default=MODEL_GL6100,
+        help="Controller model (gl6100 default, gl7001 for the single-zone GL7001A). "
+        "Chosen once; no runtime model switching.",
+    )
+    parser.add_argument(
         "--zone",
         type=int,
         default=1,
         choices=(1, 2, 3, 4),
-        help="Zone number (1-4). Zone 4 follows the pattern but was not physically tested.",
+        help="Zone number (1-4). Zone 4 follows the pattern but was not physically tested. "
+        "GL7001 is single-zone; only zone 1 exists.",
     )
     parser.add_argument("--minutes", type=int, default=1, help="Duration in whole minutes for --open")
     parser.add_argument(
@@ -1382,7 +1632,11 @@ def main():
         if value is not None and value != 0:
             args.zone = value
         setattr(args, flag, value is not None)
-    if not 1 <= args.zone <= 4:
+    model = getattr(args, "model", MODEL_GL6100)
+    if model == MODEL_GL7001:
+        if args.zone != 1:
+            parser.error("zone must be 1 for GL7001 (single-zone controller)")
+    elif not 1 <= args.zone <= 4:
         parser.error("zone must be 1-4")
 
     if args.set_pin is not None:
