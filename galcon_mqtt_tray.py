@@ -20,6 +20,8 @@ from galcon_mqtt import (
     DEFAULT_IDLE_GRACE,
     DEFAULT_POLL_INTERVAL,
     DEFAULT_PREFIX,
+    MODEL_GL6100,
+    MODEL_GL7001,
     MQTT_CONFIG_PATH,
     GalconMqttBridge,
     configure_ble_args,
@@ -98,6 +100,12 @@ def build_args(argv=None):
     parser.add_argument("--http-host")
     parser.add_argument("--http-port", type=int)
     parser.add_argument("--prefix")
+    parser.add_argument(
+        "--model",
+        choices=(MODEL_GL6100, MODEL_GL7001),
+        default=MODEL_GL6100,
+        help="Controller model (gl6100 default, gl7001 for the single-zone GL7001A).",
+    )
     parser.add_argument("--mac")
     parser.add_argument("--ble-backend")
     parser.add_argument("--esphome-host")
@@ -127,7 +135,10 @@ def build_args(argv=None):
     args.mqtt_timeout = args.mqtt_timeout if args.mqtt_timeout is not None else 30.0
     args.http_host = args.http_host or "127.0.0.1"
     args.http_port = args.http_port if args.http_port is not None else 0
-    args.prefix = args.prefix or DEFAULT_PREFIX
+    default_prefix = DEFAULT_PREFIX
+    if getattr(args, "model", MODEL_GL6100) == MODEL_GL7001:
+        default_prefix = "galcon_gl7001"
+    args.prefix = args.prefix or default_prefix
     configure_ble_args(parser, args)
     args.scan_time = args.scan_time if args.scan_time is not None else 60.0
     args.poll_interval = args.poll_interval if args.poll_interval is not None else DEFAULT_POLL_INTERVAL
@@ -355,6 +366,7 @@ class TrayApp:
             ("HTTP host", "http_host", False),
             ("HTTP port (0=off)", "http_port", False),
             ("MQTT prefix", "prefix", False),
+            ("Controller model (gl6100/gl7001)", "model", False),
             ("Controller MAC", "mac", False),
             ("Scan seconds", "scan_time", False),
             ("Poll interval seconds (0=on demand)", "poll_interval", False),
